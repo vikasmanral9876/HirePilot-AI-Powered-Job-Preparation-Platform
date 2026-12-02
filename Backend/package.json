@@ -7,6 +7,7 @@
     "start": "node server.js",
     "test": "node tests/verify_phase4.js",
     "test:security": "node tests/verify_puppeteer_security.js",
+    "test:admission": "node tests/verify_ats_admission.js",
     "dev": "npx nodemon server.js"
   },
   "keywords": [],

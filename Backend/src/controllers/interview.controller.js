@@ -219,11 +219,23 @@ async function generateResumePdfController(req, res) {
     }
 
     // If not_started (e.g. legacy report), trigger background generation and notify client
-    triggerAtsResumeGeneration(interviewReport._id);
-    return res.status(409).json({
-      message: "ATS resume generation has been initiated. Please wait a moment.",
-      status: "generating",
-    });
+    try {
+      await triggerAtsResumeGeneration(interviewReport._id, {
+        throwOnQueueFull: true,
+      });
+      return res.status(409).json({
+        message: "ATS resume generation has been initiated. Please wait a moment.",
+        status: "generating",
+      });
+    } catch (queueErr) {
+      if (queueErr?.code === "ATS_QUEUE_FULL") {
+        return res.status(503).json({
+          message: queueErr.message,
+          status: "failed",
+        });
+      }
+      throw queueErr;
+    }
   } catch (error) {
     console.error("Error in generateResumePdfController:", error);
     res.status(500).json({
@@ -319,13 +331,27 @@ async function retryAtsResumeController(req, res) {
       });
     }
 
-    const started = await triggerAtsResumeGeneration(interviewReportId, { forceRetry: true });
+    try {
+      await triggerAtsResumeGeneration(interviewReportId, {
+        forceRetry: true,
+        throwOnQueueFull: true,
+      });
 
-    res.status(200).json({
-      success: true,
-      status: "generating",
-      message: "ATS resume generation started.",
-    });
+      res.status(200).json({
+        success: true,
+        status: "generating",
+        message: "ATS resume generation started.",
+      });
+    } catch (queueErr) {
+      if (queueErr?.code === "ATS_QUEUE_FULL") {
+        return res.status(503).json({
+          success: false,
+          status: "failed",
+          message: queueErr.message,
+        });
+      }
+      throw queueErr;
+    }
   } catch (error) {
     console.error("Error in retryAtsResumeController:", error);
     res.status(500).json({
