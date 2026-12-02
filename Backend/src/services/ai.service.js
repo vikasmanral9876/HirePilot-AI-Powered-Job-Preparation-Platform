@@ -606,10 +606,23 @@ async function generateInterviewReport({
   }
 }
 
+function isAllowedPuppeteerRequest(interceptedRequest) {
+  const url = interceptedRequest.url();
+  return (
+    interceptedRequest.isNavigationRequest() &&
+    (url === "about:blank" || url.startsWith("about:blank#"))
+  );
+}
+
 async function generatePdfFromHtml(htmlContent) {
   let browser;
+  let page;
   try {
     const formattedHtml = prepareAtsResumeHtml(htmlContent);
+
+    if (!formattedHtml) {
+      throw new Error("Sanitized resume HTML is empty");
+    }
 
     browser = await puppeteer.launch({
       headless: true,
@@ -620,8 +633,35 @@ async function generatePdfFromHtml(htmlContent) {
       ],
     });
 
-    const page = await browser.newPage();
-    await page.setContent(formattedHtml, { waitUntil: "networkidle0" });
+    page = await browser.newPage();
+
+    // Disable JavaScript execution: ATS resumes are static printable HTML/CSS documents
+    await page.setJavaScriptEnabled(false);
+
+    // Block all external and local network/file requests (SSRF & egress defense)
+    await page.setRequestInterception(true);
+    page.on("request", (interceptedRequest) => {
+      try {
+        if (interceptedRequest.isInterceptResolutionHandled?.()) {
+          return;
+        }
+        if (isAllowedPuppeteerRequest(interceptedRequest)) {
+          Promise.resolve(interceptedRequest.continue()).catch(() => {});
+        } else {
+          Promise.resolve(interceptedRequest.abort("blockedbyclient")).catch(() => {});
+        }
+      } catch {
+        try {
+          if (!interceptedRequest.isInterceptResolutionHandled?.()) {
+            Promise.resolve(interceptedRequest.abort("failed")).catch(() => {});
+          }
+        } catch {
+          // Ignore errors if page/request already disposed
+        }
+      }
+    });
+
+    await page.setContent(formattedHtml, { waitUntil: "domcontentloaded" });
 
     const pdfBuffer = await page.pdf({
       format: "A4",
@@ -639,6 +679,13 @@ async function generatePdfFromHtml(htmlContent) {
     console.error("Puppeteer PDF generation failed:", error);
     throw new Error("Failed to generate PDF document");
   } finally {
+    if (page) {
+      try {
+        await page.close();
+      } catch (pageCloseErr) {
+        console.error("Error closing Puppeteer page instance:", pageCloseErr);
+      }
+    }
     if (browser) {
       try {
         await browser.close();
@@ -728,6 +775,8 @@ The response MUST be a JSON object with a single field "html" containing the HTM
 module.exports = {
   generateInterviewReport,
   generateResumePdf,
+  generatePdfFromHtml,
+  isAllowedPuppeteerRequest,
   generateGeminiContent,
   classifyGeminiError,
   extractRetryDelayMs,

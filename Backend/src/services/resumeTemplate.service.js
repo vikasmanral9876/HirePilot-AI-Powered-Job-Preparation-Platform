@@ -1,3 +1,5 @@
+const sanitizeHtml = require("sanitize-html");
+
 /**
  * Master ATS Resume Template & Styling Engine
  * Enforces clean, balanced, 1-page layout for standard resumes while remaining
@@ -353,9 +355,206 @@ function detectResumeDensity(rawHtml) {
   return "normal";
 }
 
+const ALLOWED_RESUME_TAGS = [
+  "body",
+  "header",
+  "main",
+  "section",
+  "article",
+  "footer",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "p",
+  "div",
+  "span",
+  "ul",
+  "ol",
+  "li",
+  "strong",
+  "b",
+  "em",
+  "i",
+  "u",
+  "small",
+  "br",
+  "hr",
+  "a",
+];
+
+const NON_TEXT_RESUME_TAGS = [
+  "style",
+  "script",
+  "textarea",
+  "option",
+  "noscript",
+  "xmp",
+  "head",
+  "title",
+  "iframe",
+  "object",
+  "embed",
+  "svg",
+  "math",
+  "template",
+];
+
+// Generous upper bound (~200KB; typical 1-2 page resume HTML is 3KB-15KB)
+const MAX_RESUME_HTML_LENGTH = 200 * 1024;
+
+const SAFE_COLOR_REGEX =
+  /^(?:#[0-9a-f]{3,8}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|[a-z]+)$/i;
+const SAFE_LENGTH_REGEX = /^-?\d+(?:\.\d+)?(?:pt|px|em|rem|%)$/i;
+const SAFE_SPACING_REGEX =
+  /^(?:-?\d+(?:\.\d+)?(?:pt|px|em|rem|%)|0|auto)(?:\s+(?:-?\d+(?:\.\d+)?(?:pt|px|em|rem|%)|0|auto)){0,3}$/i;
+
+const ALLOWED_RESUME_STYLES = {
+  "font-size": [/^\d+(?:\.\d+)?(?:pt|px|em|rem|%)$/i],
+  "font-weight": [/^(?:normal|bold|bolder|lighter|[1-9]00)$/i],
+  "font-style": [/^(?:normal|italic|oblique)$/i],
+  color: [SAFE_COLOR_REGEX],
+  "background-color": [
+    /^(?:#[0-9a-f]{3,8}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|transparent)$/i,
+  ],
+  "text-align": [/^(?:left|right|center|justify)$/i],
+  "text-transform": [/^(?:none|uppercase|lowercase|capitalize)$/i],
+  "text-decoration": [/^(?:none|underline)$/i],
+  "line-height": [/^(?:\d+(?:\.\d+)?(?:pt|px|em|rem|%)?|normal)$/i],
+  "letter-spacing": [SAFE_LENGTH_REGEX],
+  margin: [SAFE_SPACING_REGEX],
+  "margin-top": [SAFE_SPACING_REGEX],
+  "margin-right": [SAFE_SPACING_REGEX],
+  "margin-bottom": [SAFE_SPACING_REGEX],
+  "margin-left": [SAFE_SPACING_REGEX],
+  padding: [SAFE_SPACING_REGEX],
+  "padding-top": [SAFE_SPACING_REGEX],
+  "padding-right": [SAFE_SPACING_REGEX],
+  "padding-bottom": [SAFE_SPACING_REGEX],
+  "padding-left": [SAFE_SPACING_REGEX],
+  gap: [
+    /^(?:\d+(?:\.\d+)?(?:pt|px|em|rem|%)|0)(?:\s+(?:\d+(?:\.\d+)?(?:pt|px|em|rem|%)|0))?$/i,
+  ],
+  display: [/^(?:block|inline|inline-block|flex|inline-flex|grid|none)$/i],
+  "justify-content": [
+    /^(?:flex-start|flex-end|center|space-between|space-around|space-evenly)$/i,
+  ],
+  "align-items": [/^(?:flex-start|flex-end|center|baseline|stretch)$/i],
+  "border-top": [
+    /^(?:\d+(?:\.\d+)?(?:pt|px)\s+solid\s+(?:#[0-9a-f]{3,8}|[a-z]+)|none)$/i,
+  ],
+  "border-bottom": [
+    /^(?:\d+(?:\.\d+)?(?:pt|px)\s+solid\s+(?:#[0-9a-f]{3,8}|[a-z]+)|none)$/i,
+  ],
+  "list-style-type": [/^(?:none|disc|circle|square|decimal)$/i],
+};
+
+const DANGEROUS_CSS_PATTERN =
+  /(?:url\s*\(|expression\s*\(|@import|javascript:|vbscript:|data:|-moz-binding|behavior\s*:|\\)/i;
+
+/**
+ * Sanitizes inline CSS declarations as a defense-in-depth layer before and after sanitize-html.
+ */
+function sanitizeInlineStyle(styleValue) {
+  if (!styleValue || typeof styleValue !== "string") return "";
+
+  const safeDeclarations = [];
+  for (const decl of styleValue.split(";")) {
+    const colonIdx = decl.indexOf(":");
+    if (colonIdx === -1) continue;
+    const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+    const val = decl.slice(colonIdx + 1).trim();
+    if (!prop || !val || DANGEROUS_CSS_PATTERN.test(val)) continue;
+    const patterns = ALLOWED_RESUME_STYLES[prop];
+    if (patterns && patterns.some((re) => re.test(val))) {
+      safeDeclarations.push(`${prop}: ${val}`);
+    }
+  }
+  return safeDeclarations.join("; ");
+}
+
+/**
+ * Sanitizes AI-generated resume HTML before it enters the trusted template engine.
+ * Removes active content, external resource loaders, unsafe URL schemes, AI <style> overrides,
+ * and dangerous inline CSS while preserving semantic resume markup, classes, safe links, and layout styles.
+ */
+function sanitizeAtsResumeHtml(rawHtml) {
+  if (!rawHtml || typeof rawHtml !== "string") {
+    return "";
+  }
+
+  if (rawHtml.length > MAX_RESUME_HTML_LENGTH) {
+    const err = new Error(
+      `Resume HTML exceeds maximum allowed length of ${MAX_RESUME_HTML_LENGTH} characters`,
+    );
+    err.code = "HTML_TOO_LARGE";
+    throw err;
+  }
+
+  const sanitized = sanitizeHtml(rawHtml.trim(), {
+    allowedTags: ALLOWED_RESUME_TAGS,
+    nonTextTags: NON_TEXT_RESUME_TAGS,
+    allowedAttributes: {
+      "*": ["class", "style"],
+      a: ["href", "target", "rel", "class", "style"],
+    },
+    allowedSchemes: ["http", "https", "mailto"],
+    allowedSchemesByTag: {
+      a: ["http", "https", "mailto"],
+    },
+    allowProtocolRelative: false,
+    allowedStyles: {
+      "*": ALLOWED_RESUME_STYLES,
+    },
+    disallowedTagsMode: "discard",
+    transformTags: {
+      "*": (tagName, attribs) => {
+        const nextAttribs = { ...attribs };
+
+        if (typeof nextAttribs.class === "string") {
+          const safeClasses = nextAttribs.class
+            .split(/\s+/)
+            .filter((cls) => /^[a-zA-Z0-9_-]+$/.test(cls))
+            .join(" ");
+          if (safeClasses) {
+            nextAttribs.class = safeClasses;
+          } else {
+            delete nextAttribs.class;
+          }
+        }
+
+        if (typeof nextAttribs.style === "string") {
+          const safeStyle = sanitizeInlineStyle(nextAttribs.style);
+          if (safeStyle) {
+            nextAttribs.style = safeStyle;
+          } else {
+            delete nextAttribs.style;
+          }
+        }
+
+        return { tagName, attribs: nextAttribs };
+      },
+      a: (tagName, attribs) => {
+        const nextAttribs = { ...attribs };
+        if (nextAttribs.target && nextAttribs.target !== "_blank") {
+          delete nextAttribs.target;
+        }
+        if (nextAttribs.target === "_blank") {
+          nextAttribs.rel = "noopener noreferrer";
+        } else if (nextAttribs.rel) {
+          nextAttribs.rel = "noopener noreferrer";
+        }
+        return { tagName, attribs: nextAttribs };
+      },
+    },
+  });
+
+  return sanitized.trim();
+}
+
 /**
  * Prepares and normalizes resume HTML for Puppeteer PDF generation.
- * Strips conflicting print media paddings, injects standard ATS styles,
+ * Sanitizes untrusted HTML, strips conflicting print media paddings, injects standard ATS styles,
  * adds intelligent density classes to body, and ensures page break rules are strictly enforced.
  */
 function prepareAtsResumeHtml(rawHtml) {
@@ -363,9 +562,12 @@ function prepareAtsResumeHtml(rawHtml) {
     return "";
   }
 
-  let html = rawHtml.trim();
+  let html = sanitizeAtsResumeHtml(rawHtml);
+  if (!html) {
+    return "";
+  }
 
-  // Strip conflicting @media print body padding or @page margins if present in AI output
+  // Strip conflicting @media print body padding or @page margins if present in input
   html = html.replace(/@media\s+print\s*\{[^}]*body\s*\{[^}]*\}[^}]*\}/gi, "");
   html = html.replace(/@page\s*\{[^}]*\}/gi, "");
 
@@ -394,6 +596,10 @@ function prepareAtsResumeHtml(rawHtml) {
 
 module.exports = {
   ATS_RESUME_CSS,
+  ALLOWED_RESUME_TAGS,
+  ALLOWED_RESUME_STYLES,
+  MAX_RESUME_HTML_LENGTH,
   detectResumeDensity,
+  sanitizeAtsResumeHtml,
   prepareAtsResumeHtml,
 };

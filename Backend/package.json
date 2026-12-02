@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "test": "node tests/verify_phase4.js",
+    "test:security": "node tests/verify_puppeteer_security.js",
     "dev": "npx nodemon server.js"
   },
   "keywords": [],
@@ -25,6 +26,7 @@
     "mongoose": "^9.10.0",
     "multer": "^2.4.0",
     "pdf-parse": "^2.4.5",
-    "puppeteer": "^25.12.0"
+    "puppeteer": "^25.12.0",
+    "sanitize-html": "^2.18.2"
   }
 }
