@@ -5,6 +5,7 @@ if (!process.env.GEMINI_API_KEY && !process.env.GOOGLE_GENAI_API_KEY) {
 }
 
 const http = require("http");
+const { EventEmitter } = require("events");
 const puppeteer = require("puppeteer");
 const pdfParse = require("pdf-parse");
 
@@ -17,6 +18,12 @@ const {
 const {
   generatePdfFromHtml,
   isAllowedPuppeteerRequest,
+  isValidPdfBuffer,
+  DEFAULT_PUPPETEER_TIMEOUTS,
+  parseBoundedTimeoutEnv,
+  setPuppeteerLauncherForTesting,
+  configurePuppeteerTimeoutsForTesting,
+  resetPuppeteerTestingHooks,
 } = require("../src/services/ai.service");
 
 // Representative HTML fixtures matching Backend/tests/test_samples.js (kept self-contained
@@ -679,10 +686,387 @@ async function runSecurityTests() {
     );
     record(hasA4MediaBox, "21. PDF page dimensions remain A4 (595x842 pt)");
 
+    // ── 4. Puppeteer Timeouts, Force-Termination & PDF Validation (Mocked) ───
+    console.log("\n--- 4. Puppeteer Reliability, Timeouts & Force-Kill Tests ---");
+
+    function createMockChildProcess({ ignoreSigterm = false } = {}) {
+      const proc = new EventEmitter();
+      proc.killed = false;
+      proc.exitCode = null;
+      proc.signalCode = null;
+      proc.signalsReceived = [];
+      proc.kill = (sig = "SIGTERM") => {
+        proc.signalsReceived.push(sig);
+        // Mirror Node ChildProcess: proc.killed becomes true immediately even if process ignores SIGTERM
+        proc.killed = true;
+        if (sig === "SIGTERM" && ignoreSigterm) {
+          return true;
+        }
+        proc.signalCode = sig;
+        setImmediate(() => proc.emit("exit", null, sig));
+        return true;
+      };
+      return proc;
+    }
+
+    function createMockBrowserAndPage({
+      ignoreSigterm = false,
+      newPageImpl,
+      setContentImpl,
+      pdfImpl,
+      pageCloseImpl,
+      browserCloseImpl,
+    } = {}) {
+      const proc = createMockChildProcess({ ignoreSigterm });
+      let pageClosed = false;
+      let browserCloseCalls = 0;
+      let pageCloseCalls = 0;
+
+      const page = {
+        isClosed: () => pageClosed,
+        setJavaScriptEnabled: async () => {},
+        setRequestInterception: async () => {},
+        on: () => {},
+        setContent: setContentImpl || (async () => {}),
+        pdf:
+          pdfImpl ||
+          (async () => Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(1500, 65)])),
+        close: async (opts) => {
+          pageCloseCalls++;
+          if (pageCloseImpl) {
+            return await pageCloseImpl(opts);
+          }
+          pageClosed = true;
+        },
+      };
+
+      const browser = {
+        process: () => proc,
+        newPage: newPageImpl || (async () => page),
+        close: async () => {
+          browserCloseCalls++;
+          if (browserCloseImpl) {
+            return await browserCloseImpl();
+          }
+          if (proc.exitCode === null && proc.signalCode === null) {
+            proc.exitCode = 0;
+            setImmediate(() => proc.emit("exit", 0, null));
+          }
+        },
+        _stats: () => ({ browserCloseCalls, pageCloseCalls, proc, page }),
+      };
+
+      return { browser, page, proc };
+    }
+
+    const minimalHtml = `<div class="header"><h1 class="name">TEST USER</h1></div>`;
+
+    // 4.1 Timeout defaults & bounded env parsing (protocolTimeout distinct from overallTimeoutMs)
+    record(
+      DEFAULT_PUPPETEER_TIMEOUTS.launchTimeoutMs === 15000 &&
+        DEFAULT_PUPPETEER_TIMEOUTS.pageCreateTimeoutMs === 10000 &&
+        DEFAULT_PUPPETEER_TIMEOUTS.htmlLoadTimeoutMs === 15000 &&
+        DEFAULT_PUPPETEER_TIMEOUTS.pdfRenderTimeoutMs === 20000 &&
+        DEFAULT_PUPPETEER_TIMEOUTS.overallTimeoutMs === 45000 &&
+        DEFAULT_PUPPETEER_TIMEOUTS.protocolTimeoutMs === 30000 &&
+        DEFAULT_PUPPETEER_TIMEOUTS.cleanupTimeoutMs === 5000 &&
+        parseBoundedTimeoutEnv("PDF_TOTAL_TIMEOUT_MS", "abc", 45000, { min: 2000, max: 120000 }) === 45000 &&
+        parseBoundedTimeoutEnv("PDF_TOTAL_TIMEOUT_MS", "500", 45000, { min: 2000, max: 120000 }) === 45000 &&
+        parseBoundedTimeoutEnv("PDF_TOTAL_TIMEOUT_MS", "60000", 45000, { min: 2000, max: 120000 }) === 60000,
+      "22. Default Puppeteer timeouts, distinct protocolTimeout, and env validation verified",
+    );
+
+    // 4.2 Browser launch timeout + signal abort + late browser resolution cleanup
+    resetPuppeteerTestingHooks();
+    configurePuppeteerTimeoutsForTesting({
+      launchTimeoutMs: 40,
+      pageCreateTimeoutMs: 200,
+      htmlLoadTimeoutMs: 200,
+      pdfRenderTimeoutMs: 200,
+      overallTimeoutMs: 1000,
+      cleanupTimeoutMs: 120,
+    });
+    let launchSignalAborted = false;
+    const lateLaunchMock = createMockBrowserAndPage({
+      ignoreSigterm: true,
+      browserCloseImpl: () => new Promise(() => {}),
+    });
+    setPuppeteerLauncherForTesting((opts) => {
+      opts.signal?.addEventListener("abort", () => {
+        launchSignalAborted = true;
+      });
+      return new Promise((resolve) => {
+        // Resolve after timeout to verify late resolution is NOT abandoned
+        setTimeout(() => resolve(lateLaunchMock.browser), 80);
+      });
+    });
+
+    let launchTimeoutErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      launchTimeoutErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 220));
+    record(
+      launchTimeoutErr?.code === "PDF_STAGE_TIMEOUT" &&
+        launchTimeoutErr?.stage === "launch" &&
+        launchSignalAborted === true &&
+        lateLaunchMock.proc.signalsReceived.includes("SIGTERM") &&
+        lateLaunchMock.proc.signalsReceived.includes("SIGKILL") &&
+        lateLaunchMock.proc.signalCode === "SIGKILL",
+      "23. Browser launch timeout aborts signal and terminates late-resolved Chromium process",
+    );
+
+    // 4.3 Page creation timeout + late page resolution + browser cleanup
+    resetPuppeteerTestingHooks();
+    configurePuppeteerTimeoutsForTesting({
+      launchTimeoutMs: 200,
+      pageCreateTimeoutMs: 40,
+      htmlLoadTimeoutMs: 200,
+      pdfRenderTimeoutMs: 200,
+      overallTimeoutMs: 1000,
+      cleanupTimeoutMs: 150,
+    });
+    let latePageClosed = false;
+    const pageTimeoutMock = createMockBrowserAndPage({
+      newPageImpl: () =>
+        new Promise((resolve) => {
+          setTimeout(
+            () =>
+              resolve({
+                isClosed: () => latePageClosed,
+                close: async () => {
+                  latePageClosed = true;
+                },
+              }),
+            80,
+          );
+        }),
+    });
+    setPuppeteerLauncherForTesting(async () => pageTimeoutMock.browser);
+    let newPageTimeoutErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      newPageTimeoutErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    record(
+      newPageTimeoutErr?.code === "PDF_STAGE_TIMEOUT" &&
+        newPageTimeoutErr?.stage === "newPage" &&
+        pageTimeoutMock.browser._stats().browserCloseCalls === 1 &&
+        latePageClosed === true,
+      "24. Page creation timeout cleans up browser and closes late-resolved page",
+    );
+
+    // 4.4 HTML loading timeout cancels setContent AbortSignal
+    resetPuppeteerTestingHooks();
+    configurePuppeteerTimeoutsForTesting({
+      launchTimeoutMs: 200,
+      pageCreateTimeoutMs: 200,
+      htmlLoadTimeoutMs: 40,
+      pdfRenderTimeoutMs: 200,
+      overallTimeoutMs: 1000,
+      cleanupTimeoutMs: 150,
+    });
+    let setContentSignalAborted = false;
+    const htmlTimeoutMock = createMockBrowserAndPage({
+      setContentImpl: (_html, opts) =>
+        new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => {
+            setContentSignalAborted = true;
+            reject(opts.signal.reason || new Error("Aborted"));
+          });
+        }),
+    });
+    setPuppeteerLauncherForTesting(async () => htmlTimeoutMock.browser);
+    let htmlTimeoutErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      htmlTimeoutErr = err;
+    }
+    record(
+      htmlTimeoutErr?.code === "PDF_STAGE_TIMEOUT" &&
+        htmlTimeoutErr?.stage === "setContent" &&
+        setContentSignalAborted === true &&
+        htmlTimeoutMock.browser._stats().browserCloseCalls === 1,
+      "25. HTML loading timeout aborts setContent signal and closes browser",
+    );
+
+    // 4.5 PDF rendering timeout + stuck close() -> single cleanup deadline -> SIGTERM -> SIGKILL
+    resetPuppeteerTestingHooks();
+    configurePuppeteerTimeoutsForTesting({
+      launchTimeoutMs: 200,
+      pageCreateTimeoutMs: 200,
+      htmlLoadTimeoutMs: 200,
+      pdfRenderTimeoutMs: 40,
+      overallTimeoutMs: 1000,
+      cleanupTimeoutMs: 140,
+    });
+    const pdfTimeoutMock = createMockBrowserAndPage({
+      ignoreSigterm: true,
+      pdfImpl: () => new Promise(() => {}),
+      pageCloseImpl: () => new Promise(() => {}),
+      browserCloseImpl: () => new Promise(() => {}),
+    });
+    setPuppeteerLauncherForTesting(async () => pdfTimeoutMock.browser);
+    const cleanupStartMs = Date.now();
+    let pdfTimeoutErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      pdfTimeoutErr = err;
+    }
+    const elapsedWithCleanupMs = Date.now() - cleanupStartMs;
+    record(
+      pdfTimeoutErr?.code === "PDF_STAGE_TIMEOUT" &&
+        pdfTimeoutErr?.stage === "pdf" &&
+        pdfTimeoutMock.proc.signalsReceived[0] === "SIGTERM" &&
+        pdfTimeoutMock.proc.signalsReceived[1] === "SIGKILL" &&
+        pdfTimeoutMock.proc.signalCode === "SIGKILL" &&
+        elapsedWithCleanupMs < 600,
+      "26. PDF render timeout escalates from SIGTERM to SIGKILL within single cleanup deadline",
+    );
+
+    // 4.6 Overall generation timeout across combined slow stages (no single stage exceeded)
+    resetPuppeteerTestingHooks();
+    configurePuppeteerTimeoutsForTesting({
+      launchTimeoutMs: 200,
+      pageCreateTimeoutMs: 200,
+      htmlLoadTimeoutMs: 200,
+      pdfRenderTimeoutMs: 200,
+      overallTimeoutMs: 110,
+      cleanupTimeoutMs: 150,
+    });
+    const overallTimeoutMock = createMockBrowserAndPage({
+      newPageImpl: () =>
+        new Promise((resolve) => setTimeout(() => resolve(overallTimeoutMock.page), 45)),
+      setContentImpl: () => new Promise((resolve) => setTimeout(resolve, 45)),
+      pdfImpl: () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () => resolve(Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(1500, 65)])),
+            60,
+          ),
+        ),
+    });
+    setPuppeteerLauncherForTesting(
+      () => new Promise((resolve) => setTimeout(() => resolve(overallTimeoutMock.browser), 30)),
+    );
+    let overallTimeoutErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      overallTimeoutErr = err;
+    }
+    record(
+      overallTimeoutErr?.code === "PDF_OVERALL_TIMEOUT" &&
+        overallTimeoutErr?.stage === "overall" &&
+        overallTimeoutMock.browser._stats().browserCloseCalls === 1,
+      "27. Overall generation timeout triggers cleanly when cumulative stages exceed total budget",
+    );
+
+    // 4.7 Browser launch failure & Page creation failure (partial initialization safety)
+    resetPuppeteerTestingHooks();
+    configurePuppeteerTimeoutsForTesting({ overallTimeoutMs: 1000, cleanupTimeoutMs: 150 });
+    setPuppeteerLauncherForTesting(async () => {
+      throw new Error("Simulated Chromium binary missing");
+    });
+    let launchFailErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      launchFailErr = err;
+    }
+
+    const partialInitMock = createMockBrowserAndPage({
+      newPageImpl: async () => {
+        throw new Error("Simulated Target.createTarget failure");
+      },
+    });
+    setPuppeteerLauncherForTesting(async () => partialInitMock.browser);
+    let newPageFailErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      newPageFailErr = err;
+    }
+    record(
+      launchFailErr?.cause?.message?.includes("Chromium binary missing") &&
+        newPageFailErr?.cause?.message?.includes("Target.createTarget failure") &&
+        partialInitMock.browser._stats().pageCloseCalls === 0 &&
+        partialInitMock.browser._stats().browserCloseCalls === 1,
+      "28. Partial initialization failures handle missing browser/page safely without masking error",
+    );
+
+    // 4.8 Cleanup failure preserves original generation error
+    const cleanupFailMock = createMockBrowserAndPage({
+      pdfImpl: async () => {
+        throw new Error("Original PDF printToPDF failure");
+      },
+      pageCloseImpl: async () => {
+        throw new Error("Secondary page.close failure");
+      },
+      browserCloseImpl: async () => {
+        throw new Error("Secondary browser.close failure");
+      },
+    });
+    setPuppeteerLauncherForTesting(async () => cleanupFailMock.browser);
+    let preservedErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      preservedErr = err;
+    }
+    record(
+      preservedErr?.message === "Failed to generate PDF document" &&
+        preservedErr?.cause?.message === "Original PDF printToPDF failure" &&
+        cleanupFailMock.proc.signalsReceived.includes("SIGTERM"),
+      "29. Cleanup failures do not mask original generation error and still terminate process",
+    );
+
+    // 4.9 Valid vs invalid PDF signature & size validation inside generatePdfFromHtml
+    const validMock = createMockBrowserAndPage({
+      pdfImpl: async () => Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.alloc(1500, 65)]),
+    });
+    setPuppeteerLauncherForTesting(async () => validMock.browser);
+    const validMockPdf = await generatePdfFromHtml(minimalHtml);
+
+    const badSigMock = createMockBrowserAndPage({
+      pdfImpl: async () => Buffer.alloc(1500, 65),
+    });
+    setPuppeteerLauncherForTesting(async () => badSigMock.browser);
+    let badSigErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      badSigErr = err;
+    }
+
+    const tooSmallMock = createMockBrowserAndPage({
+      pdfImpl: async () => Buffer.from("%PDF-1.4 tiny"),
+    });
+    setPuppeteerLauncherForTesting(async () => tooSmallMock.browser);
+    let tooSmallErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml);
+    } catch (err) {
+      tooSmallErr = err;
+    }
+    record(
+      isValidPdfBuffer(validMockPdf) &&
+        badSigErr?.code === "PDF_INVALID_SIGNATURE" &&
+        tooSmallErr?.code === "PDF_INVALID_OUTPUT",
+      "30. PDF validation accepts valid %PDF- buffer and rejects bad signature or undersized output",
+    );
+
   } catch (err) {
     console.error("Unexpected test error:", err);
     record(false, "Global Test Execution", err.message);
   } finally {
+    resetPuppeteerTestingHooks();
     if (server) {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));

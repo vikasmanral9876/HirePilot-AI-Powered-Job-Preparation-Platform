@@ -458,6 +458,36 @@ async function runTests() {
       unhandledRejections.length === 0 && getAtsQueueStats().activeCount === 0,
       "14. DB failure inside background error handler releases slot with 0 unhandled rejections",
     );
+
+    // ── 7. PDF signature & size validation before ATS persistence ────────────
+    console.log("\n--- 7. ATS Persistence PDF Signature Validation ---");
+    dbStore.clear();
+    resetAtsQueueForTesting();
+    configureAtsQueueForTesting({ maxConcurrency: 1, maxQueue: 2 });
+
+    setResumeGeneratorForTesting(async () => Buffer.alloc(1500, 65)); // Missing %PDF- header
+    seedReport("bad_sig_report");
+    await triggerAtsResumeGeneration("bad_sig_report");
+    await flushAsync();
+
+    setResumeGeneratorForTesting(async () => Buffer.from("%PDF-1.4 short")); // Too small
+    seedReport("small_pdf_report");
+    await triggerAtsResumeGeneration("small_pdf_report");
+    await flushAsync();
+
+    setResumeGeneratorForTesting(async () => validPdfBuffer);
+    seedReport("good_pdf_report");
+    await triggerAtsResumeGeneration("good_pdf_report");
+    await flushAsync();
+
+    record(
+      dbStore.get("bad_sig_report").atsResume.status === "failed" &&
+        dbStore.get("bad_sig_report").atsResume.pdfData === null &&
+        dbStore.get("small_pdf_report").atsResume.status === "failed" &&
+        dbStore.get("good_pdf_report").atsResume.status === "ready" &&
+        getAtsQueueStats().trackedCount === 0,
+      "15. ATS persistence rejects invalid/undersized PDFs to 'failed' and accepts valid %PDF-",
+    );
   } catch (err) {
     console.error("Unexpected test failure:", err);
     record(false, "Global Test Execution", err.message);

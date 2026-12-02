@@ -19,13 +19,148 @@ const GEMINI_MODEL =
 
 const FALLBACK_MODELS = ["gemini-3.7-flash", "gemini-3.5-flash"];
 
+const MIN_PDF_BYTE_LENGTH = 1000;
+const PDF_SIGNATURE = Buffer.from("%PDF-", "ascii");
+
+/**
+ * Puppeteer timeout configuration (all in milliseconds).
+ * - launchTimeoutMs: waiting for Chromium startup and initial page target
+ * - pageCreateTimeoutMs: browser.newPage() execution
+ * - htmlLoadTimeoutMs: page.setContent() DOM loading
+ * - pdfRenderTimeoutMs: page.pdf() printing and font wait
+ * - overallTimeoutMs: single end-to-end deadline spanning launch -> PDF validation
+ * - protocolTimeoutMs: CDP protocol call timeout (distinct from overallTimeoutMs)
+ * - cleanupTimeoutMs: single combined deadline covering page.close, browser.close, and child kill
+ */
+const DEFAULT_PUPPETEER_TIMEOUTS = Object.freeze({
+  launchTimeoutMs: 15000,
+  pageCreateTimeoutMs: 10000,
+  htmlLoadTimeoutMs: 15000,
+  pdfRenderTimeoutMs: 20000,
+  overallTimeoutMs: 45000,
+  protocolTimeoutMs: 30000,
+  cleanupTimeoutMs: 5000,
+});
+
+const PUPPETEER_TIMEOUT_BOUNDS = Object.freeze({
+  launchTimeoutMs: { env: "PDF_BROWSER_LAUNCH_TIMEOUT_MS", min: 1000, max: 60000 },
+  pageCreateTimeoutMs: { env: "PDF_PAGE_CREATE_TIMEOUT_MS", min: 1000, max: 30000 },
+  htmlLoadTimeoutMs: { env: "PDF_HTML_LOAD_TIMEOUT_MS", min: 1000, max: 60000 },
+  pdfRenderTimeoutMs: { env: "PDF_RENDER_TIMEOUT_MS", min: 1000, max: 60000 },
+  overallTimeoutMs: { env: "PDF_TOTAL_TIMEOUT_MS", min: 2000, max: 120000 },
+  protocolTimeoutMs: { env: "PDF_PROTOCOL_TIMEOUT_MS", min: 5000, max: 180000 },
+  cleanupTimeoutMs: { env: "PDF_CLEANUP_TIMEOUT_MS", min: 500, max: 15000 },
+});
+
+function parseBoundedTimeoutEnv(name, rawValue, defaultValue, { min, max }) {
+  if (rawValue === undefined || rawValue === null || String(rawValue).trim() === "") {
+    return defaultValue;
+  }
+  const trimmed = String(rawValue).trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    console.warn(`[Puppeteer] Invalid ${name}="${trimmed}". Using default ${defaultValue}ms.`);
+    return defaultValue;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    console.warn(
+      `[Puppeteer] Out-of-range ${name}=${parsed} (allowed ${min}..${max}ms). Using default ${defaultValue}ms.`,
+    );
+    return defaultValue;
+  }
+  return parsed;
+}
+
+function getEnvPuppeteerTimeouts() {
+  return {
+    launchTimeoutMs: parseBoundedTimeoutEnv(
+      PUPPETEER_TIMEOUT_BOUNDS.launchTimeoutMs.env,
+      process.env.PDF_BROWSER_LAUNCH_TIMEOUT_MS,
+      DEFAULT_PUPPETEER_TIMEOUTS.launchTimeoutMs,
+      PUPPETEER_TIMEOUT_BOUNDS.launchTimeoutMs,
+    ),
+    pageCreateTimeoutMs: parseBoundedTimeoutEnv(
+      PUPPETEER_TIMEOUT_BOUNDS.pageCreateTimeoutMs.env,
+      process.env.PDF_PAGE_CREATE_TIMEOUT_MS,
+      DEFAULT_PUPPETEER_TIMEOUTS.pageCreateTimeoutMs,
+      PUPPETEER_TIMEOUT_BOUNDS.pageCreateTimeoutMs,
+    ),
+    htmlLoadTimeoutMs: parseBoundedTimeoutEnv(
+      PUPPETEER_TIMEOUT_BOUNDS.htmlLoadTimeoutMs.env,
+      process.env.PDF_HTML_LOAD_TIMEOUT_MS,
+      DEFAULT_PUPPETEER_TIMEOUTS.htmlLoadTimeoutMs,
+      PUPPETEER_TIMEOUT_BOUNDS.htmlLoadTimeoutMs,
+    ),
+    pdfRenderTimeoutMs: parseBoundedTimeoutEnv(
+      PUPPETEER_TIMEOUT_BOUNDS.pdfRenderTimeoutMs.env,
+      process.env.PDF_RENDER_TIMEOUT_MS,
+      DEFAULT_PUPPETEER_TIMEOUTS.pdfRenderTimeoutMs,
+      PUPPETEER_TIMEOUT_BOUNDS.pdfRenderTimeoutMs,
+    ),
+    overallTimeoutMs: parseBoundedTimeoutEnv(
+      PUPPETEER_TIMEOUT_BOUNDS.overallTimeoutMs.env,
+      process.env.PDF_TOTAL_TIMEOUT_MS,
+      DEFAULT_PUPPETEER_TIMEOUTS.overallTimeoutMs,
+      PUPPETEER_TIMEOUT_BOUNDS.overallTimeoutMs,
+    ),
+    protocolTimeoutMs: parseBoundedTimeoutEnv(
+      PUPPETEER_TIMEOUT_BOUNDS.protocolTimeoutMs.env,
+      process.env.PDF_PROTOCOL_TIMEOUT_MS,
+      DEFAULT_PUPPETEER_TIMEOUTS.protocolTimeoutMs,
+      PUPPETEER_TIMEOUT_BOUNDS.protocolTimeoutMs,
+    ),
+    cleanupTimeoutMs: parseBoundedTimeoutEnv(
+      PUPPETEER_TIMEOUT_BOUNDS.cleanupTimeoutMs.env,
+      process.env.PDF_CLEANUP_TIMEOUT_MS,
+      DEFAULT_PUPPETEER_TIMEOUTS.cleanupTimeoutMs,
+      PUPPETEER_TIMEOUT_BOUNDS.cleanupTimeoutMs,
+    ),
+  };
+}
+
 let testAiClient = null;
+let testPuppeteerLauncher = null;
+let testPuppeteerTimeouts = null;
 
 /**
  * Allows automated tests to inject a mock AI client without making real external API calls.
  */
 function setAiClientForTesting(client) {
   testAiClient = client;
+}
+
+/**
+ * Allows automated tests to inject a mock puppeteer.launch function.
+ */
+function setPuppeteerLauncherForTesting(launcherFn) {
+  testPuppeteerLauncher = typeof launcherFn === "function" ? launcherFn : null;
+}
+
+/**
+ * Allows automated tests to configure compact timeout values without weakening production env bounds.
+ */
+function configurePuppeteerTimeoutsForTesting(overrides) {
+  if (!overrides || typeof overrides !== "object") {
+    testPuppeteerTimeouts = null;
+    return;
+  }
+  const base = getEnvPuppeteerTimeouts();
+  const next = { ...base };
+  for (const key of Object.keys(DEFAULT_PUPPETEER_TIMEOUTS)) {
+    if (typeof overrides[key] === "number" && Number.isFinite(overrides[key]) && overrides[key] > 0) {
+      next[key] = Math.round(overrides[key]);
+    }
+  }
+  testPuppeteerTimeouts = next;
+}
+
+function resetPuppeteerTestingHooks() {
+  testPuppeteerLauncher = null;
+  testPuppeteerTimeouts = null;
+}
+
+function getEffectivePuppeteerTimeouts() {
+  return testPuppeteerTimeouts ? { ...testPuppeteerTimeouts } : getEnvPuppeteerTimeouts();
 }
 
 /**
@@ -614,84 +749,551 @@ function isAllowedPuppeteerRequest(interceptedRequest) {
   );
 }
 
+function isValidPdfBuffer(buffer) {
+  return (
+    Buffer.isBuffer(buffer) &&
+    buffer.length >= MIN_PDF_BYTE_LENGTH &&
+    buffer.subarray(0, PDF_SIGNATURE.length).equals(PDF_SIGNATURE)
+  );
+}
+
+function assertValidPdfBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < MIN_PDF_BYTE_LENGTH) {
+    const err = new Error("Generated PDF buffer is invalid or empty");
+    err.code = "PDF_INVALID_OUTPUT";
+    err.stage = "validation";
+    throw err;
+  }
+  if (!buffer.subarray(0, PDF_SIGNATURE.length).equals(PDF_SIGNATURE)) {
+    const err = new Error("Generated PDF buffer is missing valid %PDF- signature");
+    err.code = "PDF_INVALID_SIGNATURE";
+    err.stage = "validation";
+    throw err;
+  }
+  return buffer;
+}
+
+function createPdfError(message, { code, stage, cause } = {}) {
+  const err = new Error(message);
+  if (code) err.code = code;
+  if (stage) err.stage = stage;
+  if (cause) err.cause = cause;
+  return err;
+}
+
+function hasProcessExited(proc) {
+  if (!proc) return true;
+  return (
+    (proc.exitCode !== null && proc.exitCode !== undefined) ||
+    (proc.signalCode !== null && proc.signalCode !== undefined)
+  );
+}
+
+function waitForProcessExit(proc, timeoutMs) {
+  if (!proc || hasProcessExited(proc) || timeoutMs <= 0) {
+    return Promise.resolve(hasProcessExited(proc));
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+
+    const cleanupListeners = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (typeof proc.off === "function") {
+        proc.off("exit", onExit);
+        proc.off("close", onExit);
+      } else if (typeof proc.removeListener === "function") {
+        proc.removeListener("exit", onExit);
+        proc.removeListener("close", onExit);
+      }
+    };
+
+    const onExit = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve(true);
+    };
+
+    if (typeof proc.once === "function") {
+      proc.once("exit", onExit);
+      proc.once("close", onExit);
+    }
+
+    // Re-check after listener registration in case exit happened synchronously before listener attach
+    if (hasProcessExited(proc)) {
+      onExit();
+      return;
+    }
+
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve(hasProcessExited(proc));
+    }, timeoutMs);
+  });
+}
+
+async function runWithDeadline(promise, timeoutMs, label) {
+  if (timeoutMs <= 0) {
+    throw createPdfError(`${label} timed out`, { code: "CLEANUP_TIMEOUT" });
+  }
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(createPdfError(`${label} timed out after ${timeoutMs}ms`, { code: "CLEANUP_TIMEOUT" }));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function terminateChildProcess(proc, budgetMs) {
+  if (!proc || hasProcessExited(proc) || typeof proc.kill !== "function") {
+    return;
+  }
+
+  const deadlineAt = Date.now() + Math.max(20, budgetMs);
+  const sigtermWaitMs = Math.max(10, Math.floor(Math.max(20, budgetMs) * 0.65));
+
+  try {
+    proc.kill("SIGTERM");
+  } catch (err) {
+    if (err?.code !== "ESRCH") {
+      console.error("Failed to send SIGTERM to Chromium process:", err?.message || err);
+    }
+  }
+
+  if (hasProcessExited(proc)) {
+    return;
+  }
+
+  await waitForProcessExit(proc, sigtermWaitMs);
+
+  if (!hasProcessExited(proc)) {
+    try {
+      proc.kill("SIGKILL");
+    } catch (err) {
+      if (err?.code !== "ESRCH") {
+        console.error("Failed to send SIGKILL to Chromium process:", err?.message || err);
+      }
+    }
+
+    const remainingWait = Math.max(10, deadlineAt - Date.now());
+    await waitForProcessExit(proc, remainingWait);
+  }
+}
+
+/**
+ * Cleans up page, browser, and (if still alive or close hangs/fails) the underlying
+ * Chromium ChildProcess within ONE shared bounded cleanup deadline.
+ * Never throws so original generation errors are always preserved.
+ */
+async function cleanupPuppeteerResources({ page, browser, cleanupTimeoutMs }) {
+  const budgetMs = Math.max(50, cleanupTimeoutMs || DEFAULT_PUPPETEER_TIMEOUTS.cleanupTimeoutMs);
+  const cleanupDeadlineAt = Date.now() + budgetMs;
+  const remainingMs = () => Math.max(0, cleanupDeadlineAt - Date.now());
+  // Reserve part of the single cleanup budget for SIGTERM -> SIGKILL escalation if needed
+  const killReserveMs = Math.min(1000, Math.max(40, Math.floor(budgetMs * 0.3)));
+
+  const proc = typeof browser?.process === "function" ? browser.process() : null;
+  let browserCloseClean = false;
+
+  if (page && typeof page.close === "function" && !page.isClosed?.()) {
+    const pageBudgetMs = Math.max(
+      0,
+      Math.min(Math.floor(budgetMs * 0.3), remainingMs() - killReserveMs),
+    );
+    try {
+      if (pageBudgetMs > 0) {
+        await runWithDeadline(
+          Promise.resolve().then(() => page.close({ runBeforeUnload: false })),
+          pageBudgetMs,
+          "Puppeteer page close",
+        );
+      }
+    } catch (pageCloseErr) {
+      console.error("Error closing Puppeteer page instance:", pageCloseErr?.message || pageCloseErr);
+    }
+  }
+
+  if (browser && typeof browser.close === "function") {
+    const browserBudgetMs = Math.max(0, remainingMs() - killReserveMs);
+    try {
+      if (browserBudgetMs > 0) {
+        await runWithDeadline(
+          Promise.resolve().then(() => browser.close()),
+          browserBudgetMs,
+          "Puppeteer browser close",
+        );
+        browserCloseClean = true;
+      }
+    } catch (closeErr) {
+      console.error("Error closing Puppeteer browser instance:", closeErr?.message || closeErr);
+    }
+  }
+
+  // Never trust proc.killed alone; verify actual process exit via exitCode/signalCode
+  if (proc && !hasProcessExited(proc)) {
+    const killBudgetMs = Math.max(20, remainingMs());
+    if (!browserCloseClean || !hasProcessExited(proc)) {
+      await terminateChildProcess(proc, killBudgetMs);
+    }
+  }
+}
+
+function createLinkedAbortController(parentSignal) {
+  const controller = new AbortController();
+  if (!parentSignal) {
+    return { controller, unlink: () => {} };
+  }
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason);
+    return { controller, unlink: () => {} };
+  }
+  const onParentAbort = () => {
+    controller.abort(parentSignal.reason);
+  };
+  parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  return {
+    controller,
+    unlink: () => parentSignal.removeEventListener("abort", onParentAbort),
+  };
+}
+
+/**
+ * Executes a Puppeteer lifecycle stage bounded by both its stage timeout and the
+ * remaining overall deadline, firing cancellation and cleanup immediately on timeout.
+ */
+async function executePuppeteerStage({
+  stageName,
+  stageLabel,
+  stageTimeoutMs,
+  overallTimeoutMs,
+  overallDeadlineAt,
+  overallController,
+  onTimeoutTrigger,
+  operationFn,
+  onLateResolve,
+}) {
+  const remainingOverallMs = overallDeadlineAt - Date.now();
+  if (overallController.signal.aborted || remainingOverallMs <= 0) {
+    throw createPdfError(
+      `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
+      { code: "PDF_OVERALL_TIMEOUT", stage: "overall" },
+    );
+  }
+
+  const effectiveMs = Math.min(stageTimeoutMs, remainingOverallMs);
+  const cappedByOverall = remainingOverallMs <= stageTimeoutMs;
+  const { controller: stageController, unlink } = createLinkedAbortController(
+    overallController.signal,
+  );
+
+  let settled = false;
+  let stageTimer = null;
+  let abortListener = null;
+
+  const racePromise = new Promise((resolve, reject) => {
+    const failWithTimeout = (err) => {
+      if (settled) return;
+      settled = true;
+      if (!stageController.signal.aborted) {
+        stageController.abort(err);
+      }
+      if (typeof onTimeoutTrigger === "function") {
+        onTimeoutTrigger();
+      }
+      reject(err);
+    };
+
+    stageTimer = setTimeout(() => {
+      const err =
+        cappedByOverall || overallController.signal.aborted
+          ? createPdfError(
+              `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
+              { code: "PDF_OVERALL_TIMEOUT", stage: "overall" },
+            )
+          : createPdfError(`${stageLabel} timed out after ${effectiveMs}ms`, {
+              code: "PDF_STAGE_TIMEOUT",
+              stage: stageName,
+            });
+      failWithTimeout(err);
+    }, effectiveMs);
+
+    abortListener = () => {
+      const reason = stageController.signal.reason;
+      const err =
+        reason instanceof Error
+          ? reason
+          : createPdfError(
+              `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
+              { code: "PDF_OVERALL_TIMEOUT", stage: "overall" },
+            );
+      failWithTimeout(err);
+    };
+    stageController.signal.addEventListener("abort", abortListener, { once: true });
+
+    let opPromise;
+    try {
+      opPromise = Promise.resolve(
+        operationFn({
+          timeoutMs: effectiveMs,
+          signal: stageController.signal,
+        }),
+      );
+    } catch (syncErr) {
+      settled = true;
+      reject(syncErr);
+      return;
+    }
+
+    opPromise.then(
+      (result) => {
+        if (settled) {
+          if (typeof onLateResolve === "function") {
+            Promise.resolve(onLateResolve(result)).catch(() => {});
+          }
+          return;
+        }
+        settled = true;
+        resolve(result);
+      },
+      (err) => {
+        if (settled) {
+          // Swallow late rejection after timeout so no unhandledRejection fires
+          return;
+        }
+        settled = true;
+        if (overallController.signal.aborted) {
+          reject(
+            createPdfError(
+              `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
+              { code: "PDF_OVERALL_TIMEOUT", stage: "overall", cause: err },
+            ),
+          );
+          return;
+        }
+        if (err?.name === "TimeoutError" || stageController.signal.aborted) {
+          reject(
+            createPdfError(`${stageLabel} timed out after ${effectiveMs}ms`, {
+              code: "PDF_STAGE_TIMEOUT",
+              stage: stageName,
+              cause: err,
+            }),
+          );
+          return;
+        }
+        reject(err);
+      },
+    );
+  });
+
+  try {
+    return await racePromise;
+  } finally {
+    if (stageTimer) clearTimeout(stageTimer);
+    if (abortListener) stageController.signal.removeEventListener("abort", abortListener);
+    unlink();
+  }
+}
+
 async function generatePdfFromHtml(htmlContent) {
+  const timeouts = getEffectivePuppeteerTimeouts();
   let browser;
   let page;
+  let cleanupPromise = null;
+
+  const ensureCleanupStarted = () => {
+    if (!cleanupPromise) {
+      cleanupPromise = cleanupPuppeteerResources({
+        page,
+        browser,
+        cleanupTimeoutMs: timeouts.cleanupTimeoutMs,
+      });
+    }
+    return cleanupPromise;
+  };
+
+  const overallController = new AbortController();
+  const overallDeadlineAt = Date.now() + timeouts.overallTimeoutMs;
+  const overallTimer = setTimeout(() => {
+    const overallErr = createPdfError(
+      `PDF generation overall timeout exceeded (${timeouts.overallTimeoutMs}ms)`,
+      { code: "PDF_OVERALL_TIMEOUT", stage: "overall" },
+    );
+    overallController.abort(overallErr);
+    ensureCleanupStarted();
+  }, timeouts.overallTimeoutMs);
+
   try {
     const formattedHtml = prepareAtsResumeHtml(htmlContent);
 
     if (!formattedHtml) {
-      throw new Error("Sanitized resume HTML is empty");
+      throw createPdfError("Sanitized resume HTML is empty", {
+        code: "PDF_EMPTY_HTML",
+        stage: "sanitize",
+      });
     }
 
-    browser = await puppeteer.launch({
-      headless: true,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-      ],
-    });
+    const launchFn = testPuppeteerLauncher || ((opts) => puppeteer.launch(opts));
 
-    page = await browser.newPage();
-
-    // Disable JavaScript execution: ATS resumes are static printable HTML/CSS documents
-    await page.setJavaScriptEnabled(false);
-
-    // Block all external and local network/file requests (SSRF & egress defense)
-    await page.setRequestInterception(true);
-    page.on("request", (interceptedRequest) => {
-      try {
-        if (interceptedRequest.isInterceptResolutionHandled?.()) {
-          return;
+    browser = await executePuppeteerStage({
+      stageName: "launch",
+      stageLabel: "Puppeteer browser launch",
+      stageTimeoutMs: timeouts.launchTimeoutMs,
+      overallTimeoutMs: timeouts.overallTimeoutMs,
+      overallDeadlineAt,
+      overallController,
+      onTimeoutTrigger: ensureCleanupStarted,
+      operationFn: ({ timeoutMs, signal }) =>
+        launchFn({
+          headless: true,
+          timeout: timeoutMs,
+          protocolTimeout: timeouts.protocolTimeoutMs,
+          signal,
+          args: [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+          ],
+        }),
+      onLateResolve: async (lateBrowser) => {
+        if (lateBrowser && lateBrowser !== browser) {
+          await cleanupPuppeteerResources({
+            page: null,
+            browser: lateBrowser,
+            cleanupTimeoutMs: timeouts.cleanupTimeoutMs,
+          });
         }
-        if (isAllowedPuppeteerRequest(interceptedRequest)) {
-          Promise.resolve(interceptedRequest.continue()).catch(() => {});
-        } else {
-          Promise.resolve(interceptedRequest.abort("blockedbyclient")).catch(() => {});
-        }
-      } catch {
-        try {
-          if (!interceptedRequest.isInterceptResolutionHandled?.()) {
-            Promise.resolve(interceptedRequest.abort("failed")).catch(() => {});
-          }
-        } catch {
-          // Ignore errors if page/request already disposed
-        }
-      }
-    });
-
-    await page.setContent(formattedHtml, { waitUntil: "domcontentloaded" });
-
-    const pdfBuffer = await page.pdf({
-      format: "A4",
-      printBackground: true,
-      margin: {
-        top: "0.45in",
-        bottom: "0.45in",
-        left: "0.48in",
-        right: "0.48in",
       },
     });
 
-    return Buffer.from(pdfBuffer);
+    page = await executePuppeteerStage({
+      stageName: "newPage",
+      stageLabel: "Puppeteer page creation",
+      stageTimeoutMs: timeouts.pageCreateTimeoutMs,
+      overallTimeoutMs: timeouts.overallTimeoutMs,
+      overallDeadlineAt,
+      overallController,
+      onTimeoutTrigger: ensureCleanupStarted,
+      operationFn: () => browser.newPage(),
+      onLateResolve: async (latePage) => {
+        if (latePage && latePage !== page) {
+          try {
+            if (typeof latePage.close === "function" && !latePage.isClosed?.()) {
+              await runWithDeadline(
+                Promise.resolve().then(() => latePage.close({ runBeforeUnload: false })),
+                Math.min(1000, timeouts.cleanupTimeoutMs),
+                "Late Puppeteer page close",
+              );
+            }
+          } catch {
+            // Browser termination via ensureCleanupStarted covers stuck targets
+          }
+        }
+      },
+    });
+
+    await executePuppeteerStage({
+      stageName: "pageConfig",
+      stageLabel: "Puppeteer page security configuration",
+      stageTimeoutMs: timeouts.pageCreateTimeoutMs,
+      overallTimeoutMs: timeouts.overallTimeoutMs,
+      overallDeadlineAt,
+      overallController,
+      onTimeoutTrigger: ensureCleanupStarted,
+      operationFn: async () => {
+        // Disable JavaScript execution: ATS resumes are static printable HTML/CSS documents
+        await page.setJavaScriptEnabled(false);
+
+        // Block all external and local network/file requests (SSRF & egress defense)
+        await page.setRequestInterception(true);
+        page.on("request", (interceptedRequest) => {
+          try {
+            if (interceptedRequest.isInterceptResolutionHandled?.()) {
+              return;
+            }
+            if (isAllowedPuppeteerRequest(interceptedRequest)) {
+              Promise.resolve(interceptedRequest.continue()).catch(() => {});
+            } else {
+              Promise.resolve(interceptedRequest.abort("blockedbyclient")).catch(() => {});
+            }
+          } catch {
+            try {
+              if (!interceptedRequest.isInterceptResolutionHandled?.()) {
+                Promise.resolve(interceptedRequest.abort("failed")).catch(() => {});
+              }
+            } catch {
+              // Ignore errors if page/request already disposed
+            }
+          }
+        });
+      },
+    });
+
+    await executePuppeteerStage({
+      stageName: "setContent",
+      stageLabel: "Puppeteer HTML loading",
+      stageTimeoutMs: timeouts.htmlLoadTimeoutMs,
+      overallTimeoutMs: timeouts.overallTimeoutMs,
+      overallDeadlineAt,
+      overallController,
+      onTimeoutTrigger: ensureCleanupStarted,
+      operationFn: ({ timeoutMs, signal }) =>
+        page.setContent(formattedHtml, {
+          waitUntil: "domcontentloaded",
+          timeout: timeoutMs,
+          signal,
+        }),
+    });
+
+    const pdfBytes = await executePuppeteerStage({
+      stageName: "pdf",
+      stageLabel: "Puppeteer PDF rendering",
+      stageTimeoutMs: timeouts.pdfRenderTimeoutMs,
+      overallTimeoutMs: timeouts.overallTimeoutMs,
+      overallDeadlineAt,
+      overallController,
+      onTimeoutTrigger: ensureCleanupStarted,
+      operationFn: ({ timeoutMs }) =>
+        page.pdf({
+          format: "A4",
+          printBackground: true,
+          timeout: timeoutMs,
+          margin: {
+            top: "0.45in",
+            bottom: "0.45in",
+            left: "0.48in",
+            right: "0.48in",
+          },
+        }),
+    });
+
+    const pdfBuffer = Buffer.from(pdfBytes);
+    assertValidPdfBuffer(pdfBuffer);
+    return pdfBuffer;
   } catch (error) {
     console.error("Puppeteer PDF generation failed:", error);
-    throw new Error("Failed to generate PDF document");
+    throw createPdfError("Failed to generate PDF document", {
+      code: error?.code,
+      stage: error?.stage,
+      cause: error,
+    });
   } finally {
-    if (page) {
-      try {
-        await page.close();
-      } catch (pageCloseErr) {
-        console.error("Error closing Puppeteer page instance:", pageCloseErr);
-      }
-    }
-    if (browser) {
-      try {
-        await browser.close();
-      } catch (closeErr) {
-        console.error("Error closing Puppeteer browser instance:", closeErr);
-      }
+    clearTimeout(overallTimer);
+    try {
+      await ensureCleanupStarted();
+    } catch (unexpectedCleanupErr) {
+      console.error("Unexpected Puppeteer cleanup failure:", unexpectedCleanupErr);
     }
   }
 }
@@ -768,7 +1370,14 @@ The response MUST be a JSON object with a single field "html" containing the HTM
     return pdfBuffer;
   } catch (err) {
     console.error("Error in generateResumePdf:", err?.message || err);
-    throw new Error("We're temporarily unable to generate your ATS resume. Please try again later.");
+    throw createPdfError(
+      "We're temporarily unable to generate your ATS resume. Please try again later.",
+      {
+        code: err?.code,
+        stage: err?.stage,
+        cause: err,
+      },
+    );
   }
 }
 
@@ -777,6 +1386,16 @@ module.exports = {
   generateResumePdf,
   generatePdfFromHtml,
   isAllowedPuppeteerRequest,
+  isValidPdfBuffer,
+  assertValidPdfBuffer,
+  MIN_PDF_BYTE_LENGTH,
+  DEFAULT_PUPPETEER_TIMEOUTS,
+  PUPPETEER_TIMEOUT_BOUNDS,
+  parseBoundedTimeoutEnv,
+  getEnvPuppeteerTimeouts,
+  setPuppeteerLauncherForTesting,
+  configurePuppeteerTimeoutsForTesting,
+  resetPuppeteerTestingHooks,
   generateGeminiContent,
   classifyGeminiError,
   extractRetryDelayMs,

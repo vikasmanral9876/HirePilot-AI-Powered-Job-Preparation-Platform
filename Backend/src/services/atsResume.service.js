@@ -1,5 +1,5 @@
 const interviewReportModel = require("../models/interviewReport.model");
-const { generateResumePdf } = require("./ai.service");
+const { generateResumePdf, assertValidPdfBuffer } = require("./ai.service");
 
 /**
  * Service to manage background ATS resume generation with bounded admission control.
@@ -217,9 +217,7 @@ async function executeAtsGenerationJob(interviewReportId, reportIdStr, token, cl
       title: title || "Target Role Strategy",
     });
 
-    if (!Buffer.isBuffer(pdfBuffer) || pdfBuffer.length < 1000) {
-      throw new Error("Generated PDF buffer is invalid or empty");
-    }
+    assertValidPdfBuffer(pdfBuffer);
 
     const latestEntry = trackedJobs.get(reportIdStr);
     if (!latestEntry || latestEntry.token !== token) {
