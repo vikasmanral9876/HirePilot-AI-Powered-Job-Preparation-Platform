@@ -419,10 +419,51 @@ function classifyGeminiError(err) {
  * - Temporary 429 -> respects API retryDelay or bounded exponential backoff on current model.
  * - Authentication error -> stops immediately.
  */
-async function generateGeminiContent(params) {
-  const client = params.aiClient || testAiClient || ai;
+function delayWithSignal(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(
+      createPdfError("AI request aborted", {
+        code: "PDF_ABORTED",
+        stage: "abort",
+        cause: signal.reason instanceof Error ? signal.reason : undefined,
+      }),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      reject(
+        createPdfError("AI request aborted", {
+          code: "PDF_ABORTED",
+          stage: "abort",
+          cause: signal?.reason instanceof Error ? signal.reason : undefined,
+        }),
+      );
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
 
-  const primaryModel = params.model || GEMINI_MODEL;
+async function generateGeminiContent(params) {
+  const { signal, aiClient: paramAiClient, ...genParams } = params;
+  const client = paramAiClient || testAiClient || ai;
+
+  if (signal?.aborted) {
+    throw createPdfError("AI request aborted", {
+      code: "PDF_ABORTED",
+      stage: "abort",
+      cause: signal.reason instanceof Error ? signal.reason : undefined,
+    });
+  }
+
+  const primaryModel = genParams.model || GEMINI_MODEL;
   const modelCandidates = [
     primaryModel,
     ...FALLBACK_MODELS,
@@ -436,14 +477,29 @@ async function generateGeminiContent(params) {
     const maxRetries = 2; // Maximum 2 attempts per model for transient errors
 
     for (let retry = 0; retry < maxRetries; retry++) {
+      if (signal?.aborted) {
+        throw createPdfError("AI request aborted", {
+          code: "PDF_ABORTED",
+          stage: "abort",
+          cause: signal.reason instanceof Error ? signal.reason : undefined,
+        });
+      }
       try {
         const attempt = client.models.generateContent({
-          ...params,
+          ...genParams,
           model: currentModel,
         });
-        return await withTimeout(attempt, 25000, `Gemini Attempt (${currentModel})`);
+        return await withTimeout(attempt, 25000, `Gemini Attempt (${currentModel})`, signal);
       } catch (err) {
         lastError = err;
+
+        if (err?.code === "PDF_ABORTED" || signal?.aborted) {
+          throw createPdfError("AI request aborted", {
+            code: "PDF_ABORTED",
+            stage: "abort",
+            cause: err,
+          });
+        }
 
         // Log detailed backend error for debugging (never leak raw stack traces to user)
         console.error(
@@ -503,7 +559,7 @@ async function generateGeminiContent(params) {
             console.warn(
               `[Gemini] Model "${currentModel}" temporary rate limit. Waiting ${Math.round(delayMs / 1000)}s before retry...`
             );
-            await new Promise((r) => setTimeout(r, delayMs));
+            await delayWithSignal(delayMs, signal);
             continue;
           } else {
             console.warn(
@@ -521,7 +577,7 @@ async function generateGeminiContent(params) {
             console.warn(
               `[Gemini] Model "${currentModel}" transient server error (${err?.status || err?.code || "timeout"}). Retrying in 2s...`
             );
-            await new Promise((r) => setTimeout(r, 2000));
+            await delayWithSignal(2000, signal);
             continue;
           } else {
             console.warn(
@@ -655,8 +711,22 @@ const interviewReportJsonSchema = {
 /**
  * Executes a promise with an enforced timeout to prevent indefinitely hanging requests.
  */
-function withTimeout(promise, timeoutMs = 60000, operationName = "AI Request") {
+function withTimeout(promise, timeoutMs = 60000, operationName = "AI Request", signal = null) {
+  if (signal?.aborted) {
+    Promise.resolve(promise).catch(() => {});
+    return Promise.reject(
+      createPdfError(`${operationName} aborted.`, {
+        code: "PDF_ABORTED",
+        stage: "abort",
+        cause: signal.reason instanceof Error ? signal.reason : undefined,
+      }),
+    );
+  }
+
   let timer;
+  let onAbort;
+  const abortablePromises = [promise];
+
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
       const error = new Error(
@@ -666,9 +736,31 @@ function withTimeout(promise, timeoutMs = 60000, operationName = "AI Request") {
       reject(error);
     }, timeoutMs);
   });
+  abortablePromises.push(timeoutPromise);
 
-  return Promise.race([promise, timeoutPromise]).finally(() => {
+  if (signal) {
+    const abortPromise = new Promise((_, reject) => {
+      onAbort = () => {
+        reject(
+          createPdfError(`${operationName} aborted.`, {
+            code: "PDF_ABORTED",
+            stage: "abort",
+            cause: signal.reason instanceof Error ? signal.reason : undefined,
+          }),
+        );
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    abortablePromises.push(abortPromise);
+    // Avoid unhandled rejection if underlying promise rejects after abort
+    Promise.resolve(promise).catch(() => {});
+  }
+
+  return Promise.race(abortablePromises).finally(() => {
     clearTimeout(timer);
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
   });
 }
 
@@ -950,17 +1042,20 @@ async function cleanupPuppeteerResources({ page, browser, cleanupTimeoutMs }) {
   }
 }
 
-function createLinkedAbortController(parentSignal) {
+function createLinkedAbortController(parentSignal, mapReasonFn) {
   const controller = new AbortController();
   if (!parentSignal) {
     return { controller, unlink: () => {} };
   }
+  const toAbortReason = (rawReason) =>
+    typeof mapReasonFn === "function" ? mapReasonFn(rawReason) : rawReason;
+
   if (parentSignal.aborted) {
-    controller.abort(parentSignal.reason);
+    controller.abort(toAbortReason(parentSignal.reason));
     return { controller, unlink: () => {} };
   }
   const onParentAbort = () => {
-    controller.abort(parentSignal.reason);
+    controller.abort(toAbortReason(parentSignal.reason));
   };
   parentSignal.addEventListener("abort", onParentAbort, { once: true });
   return {
@@ -984,12 +1079,20 @@ async function executePuppeteerStage({
   operationFn,
   onLateResolve,
 }) {
+  const getOverallOrAbortError = (cause) => {
+    const reason = overallController.signal.reason;
+    if (reason?.code === "PDF_ABORTED") {
+      return reason;
+    }
+    return createPdfError(
+      `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
+      { code: "PDF_OVERALL_TIMEOUT", stage: "overall", cause },
+    );
+  };
+
   const remainingOverallMs = overallDeadlineAt - Date.now();
   if (overallController.signal.aborted || remainingOverallMs <= 0) {
-    throw createPdfError(
-      `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
-      { code: "PDF_OVERALL_TIMEOUT", stage: "overall" },
-    );
+    throw getOverallOrAbortError();
   }
 
   const effectiveMs = Math.min(stageTimeoutMs, remainingOverallMs);
@@ -1018,10 +1121,7 @@ async function executePuppeteerStage({
     stageTimer = setTimeout(() => {
       const err =
         cappedByOverall || overallController.signal.aborted
-          ? createPdfError(
-              `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
-              { code: "PDF_OVERALL_TIMEOUT", stage: "overall" },
-            )
+          ? getOverallOrAbortError()
           : createPdfError(`${stageLabel} timed out after ${effectiveMs}ms`, {
               code: "PDF_STAGE_TIMEOUT",
               stage: stageName,
@@ -1034,10 +1134,7 @@ async function executePuppeteerStage({
       const err =
         reason instanceof Error
           ? reason
-          : createPdfError(
-              `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
-              { code: "PDF_OVERALL_TIMEOUT", stage: "overall" },
-            );
+          : getOverallOrAbortError();
       failWithTimeout(err);
     };
     stageController.signal.addEventListener("abort", abortListener, { once: true });
@@ -1074,12 +1171,7 @@ async function executePuppeteerStage({
         }
         settled = true;
         if (overallController.signal.aborted) {
-          reject(
-            createPdfError(
-              `PDF generation overall timeout exceeded (${overallTimeoutMs}ms)`,
-              { code: "PDF_OVERALL_TIMEOUT", stage: "overall", cause: err },
-            ),
-          );
+          reject(getOverallOrAbortError(err));
           return;
         }
         if (err?.name === "TimeoutError" || stageController.signal.aborted) {
@@ -1106,7 +1198,7 @@ async function executePuppeteerStage({
   }
 }
 
-async function generatePdfFromHtml(htmlContent) {
+async function generatePdfFromHtml(htmlContent, { signal: externalSignal } = {}) {
   const timeouts = getEffectivePuppeteerTimeouts();
   let browser;
   let page;
@@ -1123,7 +1215,26 @@ async function generatePdfFromHtml(htmlContent) {
     return cleanupPromise;
   };
 
-  const overallController = new AbortController();
+  const { controller: overallController, unlink: unlinkExternalSignal } =
+    createLinkedAbortController(externalSignal, (reason) =>
+      reason instanceof Error && reason.code === "PDF_ABORTED"
+        ? reason
+        : createPdfError("PDF generation aborted", {
+            code: "PDF_ABORTED",
+            stage: "abort",
+            cause: reason instanceof Error ? reason : undefined,
+          }),
+    );
+
+  const onOverallAbort = () => {
+    ensureCleanupStarted();
+  };
+  if (overallController.signal.aborted) {
+    onOverallAbort();
+  } else {
+    overallController.signal.addEventListener("abort", onOverallAbort, { once: true });
+  }
+
   const overallDeadlineAt = Date.now() + timeouts.overallTimeoutMs;
   const overallTimer = setTimeout(() => {
     const overallErr = createPdfError(
@@ -1135,6 +1246,13 @@ async function generatePdfFromHtml(htmlContent) {
   }, timeouts.overallTimeoutMs);
 
   try {
+    if (overallController.signal.aborted) {
+      throw (
+        overallController.signal.reason ||
+        createPdfError("PDF generation aborted", { code: "PDF_ABORTED", stage: "abort" })
+      );
+    }
+
     const formattedHtml = prepareAtsResumeHtml(htmlContent);
 
     if (!formattedHtml) {
@@ -1290,6 +1408,8 @@ async function generatePdfFromHtml(htmlContent) {
     });
   } finally {
     clearTimeout(overallTimer);
+    overallController.signal.removeEventListener("abort", onOverallAbort);
+    unlinkExternalSignal();
     try {
       await ensureCleanupStarted();
     } catch (unexpectedCleanupErr) {
@@ -1298,7 +1418,7 @@ async function generatePdfFromHtml(htmlContent) {
   }
 }
 
-async function generateResumePdf({ resume, selfDescription, jobDescription, title }) {
+async function generateResumePdf({ resume, selfDescription, jobDescription, title, signal }) {
   const resumePdfJsonSchema = {
     type: "object",
     properties: {
@@ -1344,9 +1464,18 @@ CRITICAL LAYOUT & ATS REQUIREMENTS:
 
 The response MUST be a JSON object with a single field "html" containing the HTML structure.`;
   try {
+    if (signal?.aborted) {
+      throw createPdfError("ATS resume generation aborted", {
+        code: "PDF_ABORTED",
+        stage: "abort",
+        cause: signal.reason instanceof Error ? signal.reason : undefined,
+      });
+    }
+
     const aiCall = generateGeminiContent({
       model: GEMINI_MODEL,
       contents: prompt,
+      signal,
       config: {
         responseMimeType: "application/json",
         responseSchema: resumePdfJsonSchema,
@@ -1357,7 +1486,16 @@ The response MUST be a JSON object with a single field "html" containing the HTM
       aiCall,
       90000,
       "Resume Tailoring",
+      signal,
     );
+
+    if (signal?.aborted) {
+      throw createPdfError("ATS resume generation aborted before PDF rendering", {
+        code: "PDF_ABORTED",
+        stage: "abort",
+        cause: signal.reason instanceof Error ? signal.reason : undefined,
+      });
+    }
 
     const jsonContent = safeJsonParse(response.text);
 
@@ -1365,7 +1503,15 @@ The response MUST be a JSON object with a single field "html" containing the HTM
       throw new Error("Invalid resume format returned by AI");
     }
 
-    const pdfBuffer = await generatePdfFromHtml(jsonContent.html);
+    if (signal?.aborted) {
+      throw createPdfError("ATS resume generation aborted before PDF rendering", {
+        code: "PDF_ABORTED",
+        stage: "abort",
+        cause: signal.reason instanceof Error ? signal.reason : undefined,
+      });
+    }
+
+    const pdfBuffer = await generatePdfFromHtml(jsonContent.html, { signal });
 
     return pdfBuffer;
   } catch (err) {

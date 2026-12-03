@@ -62,6 +62,7 @@ async function runTests() {
   let tokenA;
   let tokenB;
   let reportA;
+  let staleReport;
 
   try {
     // ── 1. Model Schema Tests ──────────────────────────────────────────────────
@@ -255,9 +256,24 @@ async function runTests() {
 
     // ── 11. Test Stale Job Auto-Recovery ──────────────────────────────────────
     console.log("\n--- 11. Testing Stale Job Auto-Recovery ---");
+    // Use a separate report never triggered in this process so trackedJobs does not own it,
+    // accurately simulating an abandoned 'generating' job left behind by a previous process.
+    staleReport = await interviewReportModel.create({
+      user: testUserA._id,
+      title: "Abandoned Stale ATS Job",
+      jobDescription: "React Node.js MongoDB",
+      resume: "Candidate resume text",
+      selfDescription: "Summary",
+      matchScore: 80,
+      atsResume: {
+        status: "generating",
+        errorMessage: null,
+      },
+    });
+
     const sixMinutesAgo = new Date(Date.now() - 6 * 60 * 1000);
     await interviewReportModel.findByIdAndUpdate(
-      reportA._id,
+      staleReport._id,
       {
         $set: {
           "atsResume.status": "generating",
@@ -267,15 +283,25 @@ async function runTests() {
       { timestamps: false }
     );
 
-    const recoveredStatus = await atsResumeService.getAtsResumeStatus(reportA._id, testUserA._id);
+    const recoveredStatus = await atsResumeService.getAtsResumeStatus(staleReport._id, testUserA._id);
     assert(recoveredStatus.status === "failed", "Stale Job Recovery", "Stale generating state (>5 mins) auto-transitions to 'failed'");
-    assert(recoveredStatus.errorMessage.includes("timed out"), "Stale Error Message", "Friendly timeout message returned");
+    assert(
+      typeof recoveredStatus.errorMessage === "string" && recoveredStatus.errorMessage.includes("timed out"),
+      "Stale Error Message",
+      "Friendly timeout message returned"
+    );
 
   } catch (err) {
     console.error("Test execution failed with error:", err);
     results.push({ name: "Global Execution", status: "FAIL", details: err.message });
   } finally {
-    // Cleanup
+    // Cleanup background jobs from Section 9 cleanly before deleting test documents & closing DB
+    await atsResumeService
+      .shutdownAtsQueue({ graceTimeoutMs: 200, abortTimeoutMs: 1000 })
+      .catch(() => {});
+    if (staleReport?._id) {
+      await interviewReportModel.findByIdAndDelete(staleReport._id).catch(() => {});
+    }
     if (reportA?._id) {
       await interviewReportModel.findByIdAndDelete(reportA._id).catch(() => {});
     }

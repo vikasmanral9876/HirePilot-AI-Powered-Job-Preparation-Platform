@@ -17,10 +17,12 @@ const {
 } = require("../src/services/resumeTemplate.service");
 const {
   generatePdfFromHtml,
+  generateResumePdf,
   isAllowedPuppeteerRequest,
   isValidPdfBuffer,
   DEFAULT_PUPPETEER_TIMEOUTS,
   parseBoundedTimeoutEnv,
+  setAiClientForTesting,
   setPuppeteerLauncherForTesting,
   configurePuppeteerTimeoutsForTesting,
   resetPuppeteerTestingHooks,
@@ -1062,10 +1064,88 @@ async function runSecurityTests() {
       "30. PDF validation accepts valid %PDF- buffer and rejects bad signature or undersized output",
     );
 
+    // 4.10 External AbortSignal cancels Puppeteer rendering and reuses bounded cleanup
+    resetPuppeteerTestingHooks();
+    configurePuppeteerTimeoutsForTesting({
+      launchTimeoutMs: 500,
+      pageCreateTimeoutMs: 500,
+      htmlLoadTimeoutMs: 500,
+      pdfRenderTimeoutMs: 500,
+      overallTimeoutMs: 2000,
+      cleanupTimeoutMs: 140,
+    });
+    const externalAbortController = new AbortController();
+    const externalAbortMock = createMockBrowserAndPage({
+      ignoreSigterm: true,
+      pdfImpl: () => new Promise(() => {}),
+      pageCloseImpl: () => new Promise(() => {}),
+      browserCloseImpl: () => new Promise(() => {}),
+    });
+    setPuppeteerLauncherForTesting(async () => externalAbortMock.browser);
+    setTimeout(() => {
+      externalAbortController.abort(new Error("Server shutdown abort"));
+    }, 30);
+
+    let externalAbortErr = null;
+    try {
+      await generatePdfFromHtml(minimalHtml, { signal: externalAbortController.signal });
+    } catch (err) {
+      externalAbortErr = err;
+    }
+    record(
+      externalAbortErr?.code === "PDF_ABORTED" &&
+        externalAbortMock.proc.signalsReceived[0] === "SIGTERM" &&
+        externalAbortMock.proc.signalsReceived[1] === "SIGKILL" &&
+        externalAbortMock.proc.signalCode === "SIGKILL",
+      "31. External AbortSignal aborts active Puppeteer rendering and reuses bounded Step B cleanup",
+    );
+
+    // 4.11 External AbortSignal during Gemini synthesis prevents Puppeteer launch
+    resetPuppeteerTestingHooks();
+    let launchCalledAfterGeminiAbort = false;
+    setPuppeteerLauncherForTesting(async () => {
+      launchCalledAfterGeminiAbort = true;
+      return validMock.browser;
+    });
+    setAiClientForTesting({
+      models: {
+        generateContent: () =>
+          new Promise((resolve) => {
+            setTimeout(() => {
+              resolve({ text: JSON.stringify({ html: minimalHtml }) });
+            }, 80);
+          }),
+      },
+    });
+    const geminiAbortController = new AbortController();
+    setTimeout(() => {
+      geminiAbortController.abort(new Error("Shutdown during Gemini synthesis"));
+    }, 25);
+
+    let geminiAbortErr = null;
+    try {
+      await generateResumePdf({
+        resume: "Candidate resume",
+        jobDescription: "Role JD",
+        selfDescription: "Summary",
+        title: "Engineer",
+        signal: geminiAbortController.signal,
+      });
+    } catch (err) {
+      geminiAbortErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    setAiClientForTesting(null);
+    record(
+      geminiAbortErr?.code === "PDF_ABORTED" && launchCalledAfterGeminiAbort === false,
+      "32. External AbortSignal during Gemini synthesis cancels job and prevents Puppeteer launch",
+    );
+
   } catch (err) {
     console.error("Unexpected test error:", err);
     record(false, "Global Test Execution", err.message);
   } finally {
+    setAiClientForTesting(null);
     resetPuppeteerTestingHooks();
     if (server) {
       server.closeAllConnections?.();

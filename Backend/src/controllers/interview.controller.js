@@ -228,7 +228,10 @@ async function generateResumePdfController(req, res) {
         status: "generating",
       });
     } catch (queueErr) {
-      if (queueErr?.code === "ATS_QUEUE_FULL") {
+      if (
+        queueErr?.code === "ATS_QUEUE_FULL" ||
+        queueErr?.code === "ATS_SHUTTING_DOWN"
+      ) {
         return res.status(503).json({
           message: queueErr.message,
           status: "failed",
@@ -343,7 +346,10 @@ async function retryAtsResumeController(req, res) {
         message: "ATS resume generation started.",
       });
     } catch (queueErr) {
-      if (queueErr?.code === "ATS_QUEUE_FULL") {
+      if (
+        queueErr?.code === "ATS_QUEUE_FULL" ||
+        queueErr?.code === "ATS_SHUTTING_DOWN"
+      ) {
         return res.status(503).json({
           success: false,
           status: "failed",

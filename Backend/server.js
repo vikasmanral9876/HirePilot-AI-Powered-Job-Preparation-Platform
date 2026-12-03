@@ -22,12 +22,21 @@ if (missingEnv.length > 0) {
 }
 
 const app = require("./src/app");
-const connectToDB = require("./src/config/database");
-
-connectToDB()
+const { connectToDB, closeDB } = require("./src/config/database");
+const { startServer } = require("./src/config/shutdown");
 
 const PORT = process.env.PORT || 3000;
 
-app.listen(PORT, () => {
-    console.log(`Server is running on port ${PORT}`);
+startServer({
+  app,
+  port: PORT,
+  connectToDB,
+  closeDb: closeDB,
+  registerSignals: true,
+  onShutdownComplete: (result) => {
+    process.exit(result.hadErrors ? 1 : 0);
+  },
+}).catch((err) => {
+  console.error("[FATAL] Server startup failed:", err?.message || err);
+  process.exit(1);
 });

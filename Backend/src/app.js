@@ -38,10 +38,22 @@ const authRouter = require("./routes/auth.routes")
 const interviewRouter = require("./routes/interview.routes")
 
 const mongoose = require("mongoose");
+const { isAtsShuttingDown } = require("./services/atsResume.service");
 
 /* health check route */
 app.get("/api/health", (req, res) => {
   const isDbConnected = mongoose.connection.readyState === 1;
+  const shuttingDown = Boolean(app.locals.isShuttingDown) || isAtsShuttingDown();
+
+  if (shuttingDown) {
+    return res.status(503).json({
+      status: "shutting_down",
+      service: "HirePilot API",
+      database: isDbConnected ? "connected" : "disconnected",
+      timestamp: new Date().toISOString(),
+    });
+  }
+
   res.status(isDbConnected ? 200 : 503).json({
     status: isDbConnected ? "ok" : "degraded",
     service: "HirePilot API",

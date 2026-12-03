@@ -7,6 +7,7 @@ const path = require("path");
 const modelPath = require.resolve("../src/models/interviewReport.model");
 const dbStore = new Map();
 let simulateNextUpdateError = null;
+let simulateNextUpdateHook = null;
 
 function matchesCondition(doc, cond) {
   if (!cond) return true;
@@ -79,7 +80,12 @@ const mockInterviewReportModel = {
     });
   },
   findOneAndUpdate(filter, update) {
-    return makeQuery(() => {
+    return makeQuery(async () => {
+      if (simulateNextUpdateHook) {
+        const hook = simulateNextUpdateHook;
+        simulateNextUpdateHook = null;
+        await hook(filter, update);
+      }
       if (simulateNextUpdateError) {
         const err = simulateNextUpdateError;
         simulateNextUpdateError = null;
@@ -121,6 +127,10 @@ const interviewController = require("../src/controllers/interview.controller");
 const {
   triggerAtsResumeGeneration,
   getAtsResumeStatus,
+  beginAtsShutdown,
+  isAtsShuttingDown,
+  shutdownAtsQueue,
+  SHUTDOWN_ERROR_MESSAGE,
   STALE_JOB_THRESHOLD_MS,
   DEFAULT_PDF_MAX_CONCURRENCY,
   DEFAULT_PDF_MAX_QUEUE,
@@ -487,6 +497,124 @@ async function runTests() {
         dbStore.get("good_pdf_report").atsResume.status === "ready" &&
         getAtsQueueStats().trackedCount === 0,
       "15. ATS persistence rejects invalid/undersized PDFs to 'failed' and accepts valid %PDF-",
+    );
+
+    // ── 8. ATS Graceful Shutdown & Race Protection ─────────────────────────────
+    console.log("\n--- 8. ATS Queue Shutdown & Race Protection ---");
+    dbStore.clear();
+    resetAtsQueueForTesting();
+    configureAtsQueueForTesting({ maxConcurrency: 1, maxQueue: 5 });
+
+    // 8.1 New admissions rejected during shutdown (throwOnQueueFull vs fire-and-forget)
+    beginAtsShutdown();
+    seedReport("sd_reject_1");
+    seedReport("sd_reject_2");
+    const bgReject = await triggerAtsResumeGeneration("sd_reject_1");
+    let syncRejectErr = null;
+    try {
+      await triggerAtsResumeGeneration("sd_reject_2", { throwOnQueueFull: true });
+    } catch (err) {
+      syncRejectErr = err;
+    }
+    record(
+      isAtsShuttingDown() === true &&
+        bgReject === false &&
+        syncRejectErr?.code === "ATS_SHUTTING_DOWN" &&
+        syncRejectErr?.status === 503 &&
+        unhandledRejections.length === 0,
+      "16. New ATS admissions are rejected during shutdown without unhandled rejections",
+    );
+
+    // 8.2 In-progress DB claim finishes after shutdown starts -> rolls back to 'failed', never queues
+    resetAtsQueueForTesting();
+    configureAtsQueueForTesting({ maxConcurrency: 1, maxQueue: 5 });
+    let claimStartedDeferred = createDeferred();
+    let releaseClaimDeferred = createDeferred();
+    let generatorRanForInflight = false;
+    setResumeGeneratorForTesting(async () => {
+      generatorRanForInflight = true;
+      return validPdfBuffer;
+    });
+    seedReport("inflight_claim");
+    simulateNextUpdateHook = async () => {
+      claimStartedDeferred.resolve();
+      await releaseClaimDeferred.promise;
+    };
+    const inflightPromise = triggerAtsResumeGeneration("inflight_claim");
+    await claimStartedDeferred.promise;
+    const inflightShutdownPromise = shutdownAtsQueue({
+      graceTimeoutMs: 200,
+      abortTimeoutMs: 200,
+    });
+    releaseClaimDeferred.resolve();
+    const inflightAdmitted = await inflightPromise;
+    await inflightShutdownPromise;
+    record(
+      inflightAdmitted === false &&
+        generatorRanForInflight === false &&
+        dbStore.get("inflight_claim").atsResume.status === "failed" &&
+        dbStore.get("inflight_claim").atsResume.errorMessage === SHUTDOWN_ERROR_MESSAGE &&
+        getAtsQueueStats().queuedCount === 0 &&
+        getAtsQueueStats().trackedCount === 0,
+      "17. In-progress DB claim finishing during shutdown rolls back to 'failed' and never queues",
+    );
+
+    // 8.3 Active finishes within grace -> 'ready', while queued job becomes 'failed' without running
+    resetAtsQueueForTesting();
+    configureAtsQueueForTesting({ maxConcurrency: 1, maxQueue: 5 });
+    installDeferredGenerator();
+    deferreds.clear();
+    executionOrder.length = 0;
+    seedReport("grace_active");
+    seedReport("queued_cancelled");
+    await triggerAtsResumeGeneration("grace_active");
+    await triggerAtsResumeGeneration("queued_cancelled");
+    await flushAsync();
+
+    const graceShutdownPromise = shutdownAtsQueue({
+      graceTimeoutMs: 500,
+      abortTimeoutMs: 200,
+    });
+    deferreds.get("Role grace_active").resolve(validPdfBuffer);
+    const graceStats = await graceShutdownPromise;
+    record(
+      graceStats.activeCompletedGracefully === 1 &&
+        graceStats.queuedCancelled === 1 &&
+        !executionOrder.includes("Role queued_cancelled") &&
+        dbStore.get("grace_active").atsResume.status === "ready" &&
+        dbStore.get("queued_cancelled").atsResume.status === "failed",
+      "18. Active job within grace finishes 'ready' while queued job becomes 'failed' without starting",
+    );
+
+    // 8.4 Hung active job aborted after grace, late resolution cannot overwrite shutdown 'failed'
+    resetAtsQueueForTesting();
+    configureAtsQueueForTesting({ maxConcurrency: 1, maxQueue: 2 });
+    const hungDeferred = createDeferred();
+    let observedAbortSignal = null;
+    setResumeGeneratorForTesting(async ({ signal }) => {
+      observedAbortSignal = signal;
+      return await hungDeferred.promise;
+    });
+    seedReport("hung_active");
+    await triggerAtsResumeGeneration("hung_active");
+    await flushAsync();
+
+    const abortShutdownStats = await shutdownAtsQueue({
+      graceTimeoutMs: 40,
+      abortTimeoutMs: 40,
+    });
+    // Now resolve the hung generator late with a valid PDF -> must NOT overwrite 'failed'
+    hungDeferred.resolve(validPdfBuffer);
+    await flushAsync();
+
+    record(
+      observedAbortSignal?.aborted === true &&
+        abortShutdownStats.activeAborted === 1 &&
+        abortShutdownStats.activeForcedFailed === 1 &&
+        dbStore.get("hung_active").atsResume.status === "failed" &&
+        dbStore.get("hung_active").atsResume.pdfData === null &&
+        getAtsQueueStats().trackedCount === 0,
+      "19. Hung active job is aborted after grace, marked 'failed', and late completion cannot overwrite",
     );
   } catch (err) {
     console.error("Unexpected test failure:", err);
