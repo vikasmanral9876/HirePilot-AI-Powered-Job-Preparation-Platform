@@ -9,6 +9,7 @@
     "test:security": "node tests/verify_puppeteer_security.js",
     "test:admission": "node tests/verify_ats_admission.js",
     "test:shutdown": "node tests/verify_graceful_shutdown.js",
+    "test:auth": "node tests/verify_auth_hardening.js",
     "dev": "npx nodemon server.js"
   },
   "keywords": [],

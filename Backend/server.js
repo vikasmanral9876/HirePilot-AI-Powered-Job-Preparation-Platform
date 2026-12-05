@@ -1,24 +1,31 @@
 require("dotenv").config();
+const { validateStartupConfig } = require("./src/utils/authValidation");
 
 // Validate critical environment variables at startup without leaking values
-const requiredEnv = ["MONGO_URI", "JWT_SECRET"];
-const missingEnv = requiredEnv.filter((key) => !process.env[key]);
-const hasAiKey = Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_GENAI_API_KEY);
+const configValidation = validateStartupConfig(process.env);
 
-if (!hasAiKey) {
-  missingEnv.push("GEMINI_API_KEY");
+for (const warning of configValidation.warnings) {
+  console.warn(`[CONFIG WARNING] ${warning}`);
 }
 
-if (missingEnv.length > 0) {
+if (configValidation.errors.length > 0) {
+  console.error(
+    `[CONFIG ERROR]\n` +
+      configValidation.errors.map((e) => ` - ${e}`).join("\n"),
+  );
+}
+
+if (configValidation.missingRequired.length > 0) {
   console.warn(
-    `[CONFIG WARNING] Missing required environment variables:\n` +
-      missingEnv.map((k) => ` - ${k}`).join("\n") +
+    `[CONFIG WARNING] Missing or invalid required environment variables:\n` +
+      configValidation.missingRequired.map((k) => ` - ${k}`).join("\n") +
       `\nPlease verify your environment configuration.`,
   );
-  if (process.env.NODE_ENV === "production") {
-    console.error("[FATAL] Production startup aborted due to missing configuration.");
-    process.exit(1);
-  }
+}
+
+if (!configValidation.ok) {
+  console.error("[FATAL] Startup aborted due to missing or invalid configuration.");
+  process.exit(1);
 }
 
 const app = require("./src/app");

@@ -3,8 +3,80 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const tokenBlacklistModel = require("../models/blacklist.model");
 const { OAuth2Client } = require("google-auth-library");
+const {
+  isPlainObject,
+  buildExactCaseInsensitiveRegex,
+  validateAndNormalizeEmail,
+  validateAndNormalizeUsername,
+  validateRegistrationPassword,
+  validateLoginPassword,
+  validateGoogleIdTokenInput,
+  sanitizeGoogleUsername,
+  generateDeterministicUsernameCandidate,
+  resolveGoogleAuthConfig,
+} = require("../utils/authValidation");
 
-const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+let cachedGoogleClient = null;
+let cachedGoogleClientId = null;
+let testGoogleVerifier = null;
+
+function getGoogleOAuthClient(clientId) {
+  if (!cachedGoogleClient || cachedGoogleClientId !== clientId) {
+    cachedGoogleClient = new OAuth2Client(clientId);
+    cachedGoogleClientId = clientId;
+  }
+  return cachedGoogleClient;
+}
+
+/**
+ * Allows automated non-production tests to mock Google ID token verification.
+ */
+function setGoogleVerifierForTesting(verifierFn) {
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("setGoogleVerifierForTesting cannot be used in production.");
+  }
+  testGoogleVerifier = typeof verifierFn === "function" ? verifierFn : null;
+}
+
+async function verifyGoogleIdToken(idToken, clientId) {
+  if (process.env.NODE_ENV !== "production" && testGoogleVerifier) {
+    return testGoogleVerifier({ idToken, audience: clientId });
+  }
+  const client = getGoogleOAuthClient(clientId);
+  const ticket = await client.verifyIdToken({
+    idToken,
+    audience: clientId,
+  });
+  return ticket.getPayload();
+}
+
+async function findUserByEmailWithFallback(normalizedEmail, { selectPassword = false } = {}) {
+  const applySelect = (query) => (selectPassword ? query.select("+password") : query);
+  let user = await applySelect(userModel.findOne({ email: normalizedEmail }));
+  if (!user) {
+    user = await applySelect(
+      userModel.findOne({ email: buildExactCaseInsensitiveRegex(normalizedEmail) }),
+    );
+  }
+  return user;
+}
+
+function isDuplicateKeyError(err) {
+  if (!err) return false;
+  return err.code === 11000 || err.cause?.code === 11000;
+}
+
+function getDuplicateKeyFields(err) {
+  if (!isDuplicateKeyError(err)) return [];
+  const source = err.code === 11000 ? err : err.cause;
+  if (source?.keyPattern && typeof source.keyPattern === "object") {
+    return Object.keys(source.keyPattern);
+  }
+  if (source?.keyValue && typeof source.keyValue === "object") {
+    return Object.keys(source.keyValue);
+  }
+  return [];
+}
 
 const isProduction = process.env.NODE_ENV === "production";
 
@@ -29,16 +101,54 @@ const getClearCookieOptions = () => ({
 
 async function registerUserController(req, res) {
   try {
-    const { username, email, password } = req.body;
-    if (!username || !email || !password) {
+    if (!isPlainObject(req.body)) {
       return res.status(400).json({
         message: "Please provide username, email and password",
       });
     }
 
-    const isUserAlreadyExists = await userModel.findOne({
-      $or: [{ username }, { email }],
-    });
+    const { username: rawUsername, email: rawEmail, password: rawPassword } = req.body;
+    if (rawUsername === undefined || rawUsername === null || rawEmail === undefined || rawEmail === null || rawPassword === undefined || rawPassword === null) {
+      return res.status(400).json({
+        message: "Please provide username, email and password",
+      });
+    }
+
+    const usernameCheck = validateAndNormalizeUsername(rawUsername);
+    if (!usernameCheck.valid) {
+      return res.status(400).json({
+        message: usernameCheck.message,
+      });
+    }
+
+    const emailCheck = validateAndNormalizeEmail(rawEmail);
+    if (!emailCheck.valid) {
+      return res.status(400).json({
+        message: emailCheck.message,
+      });
+    }
+
+    const passwordCheck = validateRegistrationPassword(rawPassword);
+    if (!passwordCheck.valid) {
+      return res.status(400).json({
+        message: passwordCheck.message,
+      });
+    }
+
+    const { username } = usernameCheck;
+    const { email } = emailCheck;
+    const { password } = passwordCheck;
+
+    const isUserAlreadyExists = await userModel
+      .findOne({
+        $or: [
+          { username },
+          { email },
+          { email: buildExactCaseInsensitiveRegex(email) },
+        ],
+      })
+      .select("_id")
+      .lean();
 
     if (isUserAlreadyExists) {
       return res.status(409).json({
@@ -75,9 +185,14 @@ async function registerUserController(req, res) {
       },
     });
   } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      return res.status(409).json({
+        message: "Account already exists with this email address or username",
+      });
+    }
     console.error("Error in registerUserController:", error);
     res.status(500).json({
-      message: error.message || "Failed to register user",
+      message: "Failed to register user",
     });
   }
 }
@@ -90,15 +205,37 @@ async function registerUserController(req, res) {
 
 async function loginUserController(req, res) {
   try {
-    const { email, password } = req.body;
-
-    if (!email || !password) {
+    if (!isPlainObject(req.body)) {
       return res.status(400).json({
         message: "Please provide email and password",
       });
     }
 
-    const user = await userModel.findOne({ email }).select("+password");
+    const { email: rawEmail, password: rawPassword } = req.body;
+
+    if (rawEmail === undefined || rawEmail === null || rawEmail === "" || rawPassword === undefined || rawPassword === null || rawPassword === "") {
+      return res.status(400).json({
+        message: "Please provide email and password",
+      });
+    }
+
+    const emailCheck = validateAndNormalizeEmail(rawEmail);
+    if (!emailCheck.valid) {
+      return res.status(400).json({
+        message: emailCheck.message,
+      });
+    }
+
+    const passwordCheck = validateLoginPassword(rawPassword);
+    if (!passwordCheck.valid) {
+      return res.status(400).json({
+        message: passwordCheck.message,
+      });
+    }
+
+    const user = await findUserByEmailWithFallback(emailCheck.email, {
+      selectPassword: true,
+    });
 
     if (!user || !user.password) {
       return res.status(401).json({
@@ -106,7 +243,7 @@ async function loginUserController(req, res) {
       });
     }
 
-    const isPasswordValid = await bcrypt.compare(password, user.password);
+    const isPasswordValid = await bcrypt.compare(passwordCheck.password, user.password);
 
     if (!isPasswordValid) {
       return res.status(401).json({
@@ -141,7 +278,7 @@ async function loginUserController(req, res) {
   } catch (error) {
     console.error("Error in loginUserController:", error);
     res.status(500).json({
-      message: error.message || "Failed to login user",
+      message: "Failed to login user",
     });
   }
 }
@@ -217,75 +354,181 @@ async function getMeController(req, res) {
  * @access Public
  */
 async function googleAuthController(req, res) {
-  const { idToken } = req.body;
+  const googleConfig = resolveGoogleAuthConfig(process.env);
+  if (!googleConfig.enabled || !googleConfig.configured) {
+    return res.status(503).json({
+      message: "Google authentication is not available.",
+    });
+  }
 
-  if (!idToken) {
+  if (!isPlainObject(req.body)) {
     return res.status(400).json({
       message: "Google ID token is required.",
     });
   }
 
-  try {
-    const ticket = await googleClient.verifyIdToken({
-      idToken,
-      audience: process.env.GOOGLE_CLIENT_ID,
+  const tokenCheck = validateGoogleIdTokenInput(req.body.idToken);
+  if (!tokenCheck.valid) {
+    return res.status(400).json({
+      message: tokenCheck.message,
     });
+  }
 
-    const payload = ticket.getPayload();
-    if (!payload || !payload.email) {
-      return res.status(400).json({
+  let payload;
+  try {
+    payload = await verifyGoogleIdToken(tokenCheck.idToken, googleConfig.clientId);
+  } catch (error) {
+    console.error("Google auth verification failed:", error?.message || error);
+    return res.status(401).json({
+      message: "Google authentication failed. Invalid or expired token.",
+    });
+  }
+
+  try {
+    if (!isPlainObject(payload) || typeof payload.sub !== "string" || !payload.sub.trim() || payload.sub.length > 255) {
+      return res.status(401).json({
         message: "Invalid Google token payload.",
       });
     }
 
-    const { sub: googleId, email, name, picture } = payload;
-    const normalizedEmail = email.toLowerCase().trim();
+    const audMatches = Array.isArray(payload.aud)
+      ? payload.aud.includes(googleConfig.clientId)
+      : payload.aud === googleConfig.clientId;
+    if (!audMatches) {
+      return res.status(401).json({
+        message: "Google token audience mismatch.",
+      });
+    }
 
-    // 1. Look for existing user by googleId or email
-    let user = await userModel.findOne({
-      $or: [{ googleId }, { email: normalizedEmail }],
-    });
+    if (payload.email_verified !== true) {
+      return res.status(401).json({
+        message: "Google account email is not verified.",
+      });
+    }
+
+    const emailCheck = validateAndNormalizeEmail(payload.email);
+    if (!emailCheck.valid) {
+      return res.status(401).json({
+        message: "Invalid Google token payload.",
+      });
+    }
+
+    const googleId = payload.sub.trim();
+    const normalizedEmail = emailCheck.email;
+    const rawPicture =
+      typeof payload.picture === "string" &&
+      /^https?:\/\//i.test(payload.picture.trim()) &&
+      payload.picture.trim().length <= 2048
+        ? payload.picture.trim()
+        : null;
+
+    // 1. Lookup by verified googleId first; fall back to verified normalized email
+    let user = await userModel.findOne({ googleId });
+    if (!user) {
+      user = await findUserByEmailWithFallback(normalizedEmail);
+    }
 
     let isFirstTime = false;
 
     if (user) {
-      // If user exists by email but googleId was not yet linked, link it
-      let needsSave = false;
-      if (!user.googleId) {
-        user.googleId = googleId;
-        needsSave = true;
-      }
-      if (!user.avatar && picture) {
-        user.avatar = picture;
-        needsSave = true;
+      if (user.googleId && user.googleId !== googleId) {
+        return res.status(409).json({
+          message: "This email address is already linked to a different Google account.",
+        });
       }
 
-      // Check if user has already logged in before
-      const count = typeof user.loginCount === "number" ? user.loginCount : 1;
-      user.loginCount = count + 1;
-      user.isFirstLogin = false;
-      needsSave = true;
-
-      if (needsSave) {
-        await user.save();
+      const linkSetFields = {
+        googleId,
+        isFirstLogin: false,
+      };
+      if (!user.avatar && rawPicture) {
+        linkSetFields.avatar = rawPicture;
       }
+
+      const updatedUser = await userModel.findOneAndUpdate(
+        {
+          _id: user._id,
+          $or: [
+            { googleId: { $exists: false } },
+            { googleId: null },
+            { googleId: "" },
+            { googleId },
+          ],
+        },
+        {
+          $set: linkSetFields,
+          $inc: { loginCount: 1 },
+        },
+        { returnDocument: "after" },
+      );
+
+      if (!updatedUser) {
+        const currentRecord = await userModel
+          .findById(user._id)
+          .select("googleId")
+          .lean();
+        if (!currentRecord) {
+          return res.status(401).json({
+            message: "Account not found.",
+          });
+        }
+        return res.status(409).json({
+          message: "This email address is already linked to a different Google account.",
+        });
+      }
+
+      user = updatedUser;
       isFirstTime = false;
     } else {
-      // 2. New user: determine unique username
-      let candidateUsername = name ? name.trim() : normalizedEmail.split("@")[0];
-      const existingUsername = await userModel.findOne({ username: candidateUsername });
-      if (existingUsername) {
-        candidateUsername = `${candidateUsername}_${Math.floor(1000 + Math.random() * 9000)}`;
+      // 2. New user: sanitize display name and resolve username collisions deterministically
+      const baseUsername = sanitizeGoogleUsername(payload.name, normalizedEmail);
+      let createdUser = null;
+
+      for (let attempt = 0; attempt <= 10; attempt += 1) {
+        const candidateUsername = generateDeterministicUsernameCandidate(
+          baseUsername,
+          googleId,
+          attempt,
+        );
+        const existingUsername = await userModel
+          .findOne({ username: candidateUsername })
+          .select("_id")
+          .lean();
+        if (existingUsername) {
+          continue;
+        }
+
+        try {
+          createdUser = await userModel.create({
+            username: candidateUsername,
+            email: normalizedEmail,
+            googleId,
+            avatar: rawPicture,
+            isFirstLogin: true,
+            loginCount: 1,
+          });
+          break;
+        } catch (createErr) {
+          const dupFields = getDuplicateKeyFields(createErr);
+          if (dupFields.includes("username") && !dupFields.includes("email") && !dupFields.includes("googleId")) {
+            continue;
+          }
+          if (isDuplicateKeyError(createErr)) {
+            return res.status(409).json({
+              message: "Account already exists with this email address",
+            });
+          }
+          throw createErr;
+        }
       }
 
-      user = await userModel.create({
-        username: candidateUsername,
-        email: normalizedEmail,
-        googleId,
-        avatar: picture || null,
-        isFirstLogin: true,
-        loginCount: 1,
-      });
+      if (!createdUser) {
+        return res.status(409).json({
+          message: "Unable to allocate a unique username for Google account",
+        });
+      }
+
+      user = createdUser;
       isFirstTime = true;
     }
 
@@ -310,9 +553,9 @@ async function googleAuthController(req, res) {
       },
     });
   } catch (error) {
-    console.error("Google auth verification failed:", error);
-    return res.status(401).json({
-      message: "Google authentication failed. Invalid or expired token.",
+    console.error("Error in googleAuthController:", error);
+    return res.status(500).json({
+      message: "Google authentication failed. Please try again later.",
     });
   }
 }
@@ -323,4 +566,5 @@ module.exports = {
   logoutUserController,
   getMeController,
   googleAuthController,
+  setGoogleVerifierForTesting,
 };
